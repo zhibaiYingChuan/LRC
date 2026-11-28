@@ -5,7 +5,7 @@
 // ============================================================
 // v0.8.5 Step 18：版本号常量（CDP 测试与运行时查询使用）
 // v0.8.25：保留硬编码版本号作为 fallback，启动时异步从后端获取真实版本号
-const APP_VERSION = '0.11.5';
+const APP_VERSION = '0.11.6';
 window.__LRC_VERSION__ = APP_VERSION;
 
 /**
@@ -2683,7 +2683,8 @@ let startServiceAbortController = null;
 let _startServiceInProgress = false; // v0.8.13 D1: 防护幽灵 progress 事件
 
 function postMessageToParent(type, extra = {}, timeoutMs = 30000, externalSignal) {
-  return new Promise(async (resolve, reject) => {
+  return new Promise((resolve, reject) => {
+    (async () => {
     // v0.8.6 Step 2 / N003 G058：若外部信号已 abort，立即拒绝
     if (externalSignal && externalSignal.aborted) {
       reject(new DOMException('Aborted', 'AbortError'));
@@ -2802,6 +2803,7 @@ function postMessageToParent(type, extra = {}, timeoutMs = 30000, externalSignal
       pendingPostMessageRequests.delete(reqId);
       reject(new Error('发送请求失败: ' + e.message));
     }
+    })().catch(reject);
   });
 }
 

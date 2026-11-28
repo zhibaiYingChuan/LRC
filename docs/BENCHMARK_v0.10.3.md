@@ -1,5 +1,8 @@
 # Loong Recall v0.10.3 基准测试报告 — LongMemEval 检索精度
 
+> **历史报告（v0.10.3）**：当前主指标见 [BENCHMARKS.md](../BENCHMARKS.md)
+> （v0.11.6：Session 95.69% / Turn 86.21%）。本页数字不随版本更新。
+
 - 测试版本：v0.10.3
 - 测试日期：2026-11-09
 - 测试环境：Windows 10 专业版，Intel Core i5-9600KF @ 3.70GHz（6 核 6 线程），24 GB RAM

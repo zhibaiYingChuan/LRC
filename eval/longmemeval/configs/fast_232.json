@@ -1,6 +1,8 @@
 {
   "protocol": "longmemeval-fast-232",
+  "version": "0.11.6",
   "mode": "fast",
+  "retrieval": "standard BM25 IDF + 洛书几何",
   "top_k": 10,
   "max_instances": 250,
   "n_shards": 3,
@@ -13,6 +15,7 @@
   "dataset_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
   "split_manifest": "../splits/fast_232.json",
   "expected": "../expected/fast_232.json",
+  "baseline": "../expected/bm25_232.json",
   "build": {
     "command": "cargo build --release --features server",
     "must_not_enable": ["ml", "cuda"],

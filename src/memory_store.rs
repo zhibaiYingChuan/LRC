@@ -95,6 +95,21 @@ pub(crate) fn emit_remember_profile(line: String) {
 const BM25_K1: f32 = 1.2;
 const BM25_B: f32 = 0.75;
 
+/// 标准 BM25 IDF：`ln(1 + (N - df + 0.5) / (df + 0.5))`。
+///
+/// v0.11.6 修复：旧式 `ln((N+1)/(df+1)) + 1` 给常见词设了 1.0 的权重下限，
+/// 在 LongMemEval 232 上被同协议 BM25 基线反超（Session 92.24% vs 94.83%）。
+/// 根因是 "what/did/with" 这类高频词仍能贡献接近 1 的分数，稀释了
+/// "degree/graduate" 等实义词的区分度。标准 BM25 IDF 让 df→N 的常见词
+/// 权重趋近 0，稀有词权重更高。
+pub(crate) fn bm25_idf(n_docs: f32, df: usize) -> f32 {
+    debug_assert!(
+        df as f32 <= n_docs,
+        "BM25 IDF: df({df}) 不能超过 n_docs({n_docs})"
+    );
+    (1.0 + (n_docs - df as f32 + 0.5) / (df as f32 + 0.5)).ln()
+}
+
 /// 语义向量域过滤权重（v0.8.52）：
 /// deep 路洛书向量是纯字符位置统计特征（density/entropy/position_weight），不含词义，
 /// 短 query 与无关长记忆的余弦区分度低，实测 dev 库 32 组 query 中 deep top1 与 query
@@ -7172,13 +7187,7 @@ impl<P: Persistence> MemoryStore<P> {
                 // S6：`doc_freq` 在裁剪集上统计，但因被裁候选的词频恒为 0，
                 // 其值**等于**全量统计；`n_docs` 保持全量口径（见上方注释）。
                 let n_docs = n_cand.max(1) as f32;
-                let idf: Vec<f32> = doc_freq
-                    .iter()
-                    .map(|df| {
-                        // 使用平滑 IDF: log((N + 1) / (df + 1)) + 1，避免除零和负值
-                        ((n_docs + 1.0) / (*df as f32 + 1.0)).ln() + 1.0
-                    })
-                    .collect();
+                let idf: Vec<f32> = doc_freq.iter().map(|df| bm25_idf(n_docs, *df)).collect();
 
                 // v0.8.50 BM25 检索质量修复：候选集合平均文档长度（token 数），
                 // 供 BM25 饱和归一使用。复用第一遍统计的总 token 数（结果逐位相同）。

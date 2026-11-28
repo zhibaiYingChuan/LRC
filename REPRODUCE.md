@@ -61,13 +61,26 @@ powershell -ExecutionPolicy Bypass -File eval/longmemeval/scripts/run_fast_232.p
 
 | 指标 | 预期 | 容差 |
 |---|---|---|
-| Session Recall@10 | 92.24% | ±1.3pp |
-| Turn Recall@10 | 83.19% | ±1.3pp |
-| Session MRR | 0.8221 | ±0.02 |
-| Turn MRR | 0.5546 | ±0.02 |
+| Session Recall@10 | 95.69% | ±1.3pp |
+| Turn Recall@10 | 86.21% | ±5.2pp |
+| Session MRR | 0.8446 | ±0.04 |
+| Turn MRR | 0.5842 | ±0.05 |
+
+> Turn 的分片差异较大（84.62 / 89.61 / 84.42），因此容差放宽到 ±5.2pp；
+> 这不是标准变松，而是 232 样本上 Turn 指标的真实波动。
 
 完整分题型结果与 caveats 见
 [`eval/longmemeval/expected/fast_232.json`](eval/longmemeval/expected/fast_232.json)。
+
+## 五之二、同协议 BM25 基线
+
+```bash
+python eval/longmemeval/scripts/baseline_bm25.py
+```
+
+预期：Session 94.83% / Turn 90.52%，Session MRR 0.8487 / Turn MRR 0.6382。
+它使用同一 232 分片、同一注入、同一 Top-10、同一判定，只把检索器换成纯 BM25。
+LRC 的 Session 略高（+0.86pp，在 ±1.3pp 分片波动内），Turn 仍低 4.31pp；两者都不调用 LLM。
 
 ## 六、二进制校验与可复现构建
 

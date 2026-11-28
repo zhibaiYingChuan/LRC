@@ -25,14 +25,14 @@ AI 本身不会跨会话记住这些；LRC 就是给它补上这块记忆。
 
 ## 30 秒上手
 
-到 [v0.11.5 Releases](https://github.com/zhibaiYingChuan/LRC/releases/tag/v0.11.5)
+到 [v0.11.6 Releases](https://github.com/zhibaiYingChuan/LRC/releases/tag/v0.11.6)
 下载对应平台的桌面安装包：
 
 | 平台 | 安装包 |
 |---|---|
-| Windows | `lrc-desktop-v0.11.5-windows-x86_64-setup.exe` |
-| macOS（Apple 芯片） | `lrc-desktop-v0.11.5-macos-arm64.dmg` |
-| Linux | `lrc-desktop-v0.11.5-linux-amd64.deb` 或 `lrc-desktop-v0.11.5-linux-x86_64.AppImage` |
+| Windows | `lrc-desktop-v0.11.6-windows-x86_64-setup.exe` |
+| macOS（Apple 芯片） | `lrc-desktop-v0.11.6-macos-arm64.dmg` |
+| Linux | `lrc-desktop-v0.11.6-linux-amd64.deb` 或 `lrc-desktop-v0.11.6-linux-x86_64.AppImage` |
 
 安装后打开 LRC Desktop：
 
@@ -67,11 +67,11 @@ AI 本身不会跨会话记住这些；LRC 就是给它补上这块记忆。
 `lrc` 是一个**纯客户端**：它不加载模型，只通过 HTTP 调用常驻的 sidecar。
 把下面两个文件下载到**同一个目录**即可使用：
 
-- CLI：`lrc-cli-v0.11.5-windows-x86_64.exe` / `lrc-cli-v0.11.5-macos-arm64` / `lrc-cli-v0.11.5-linux-x86_64`
+- CLI：`lrc-cli-v0.11.6-windows-x86_64.exe` / `lrc-cli-v0.11.6-macos-arm64` / `lrc-cli-v0.11.6-linux-x86_64`
 - Sidecar（稳定别名）：`lrc-sidecar-windows-x64.exe` / `lrc-sidecar-darwin-arm64` / `lrc-sidecar-linux-x64`
 
 CLI 会在同目录自动识别这些稳定别名；若你下载的是带版本号的 sidecar
-（`lrc-v0.11.5-*`），把它重命名为 `lrc-sidecar`（Windows 为 `lrc-sidecar.exe`）即可。
+（`lrc-v0.11.6-*`），把它重命名为 `lrc-sidecar`（Windows 为 `lrc-sidecar.exe`）即可。
 
 ```bash
 lrc doctor                      # 检查 daemon、版本、模型与数据目录
@@ -182,6 +182,9 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 
 ### 检索
 
+- **不依赖 LLM**：fast 路在本地完成 BM25 + 洛书几何，不调用大模型；没有 token 成本、
+  不联网、结果可解释。`--llm-api` 是可选的查询翻译，默认关闭；ML 编码是另一条路径。
+  这也是与 mem0 / Zep 等“内部用 LLM 做抽取/摘要/检索”的记忆工具的核心差异。
 - **三路融合**：关键词快路 + 深度语义路 + 语义向量路，按结果融合排序。
 - **代码搜索**：对项目代码建立片段索引，按关键词检索文件、函数与行号。
 - **可解释**：检索结果带通路来源与分数分解，便于判断「为什么是这几条」。
@@ -300,8 +303,9 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 | [eval/longmemeval/](eval/longmemeval/README.md) | 脚本、分片清单、配置、原始日志、期望指标 |
 | [eval/write_quality/](eval/write_quality/README.md) | `absorb` 写质量：判定精确率/召回、误吸收、幂等（20 条标注集，基线待跑） |
 
-主指标：**LongMemEval-S fast 232（v0.10.3）**，Session Recall@10 **92.24%** / Turn Recall@10 **83.19%**。
-这是 fast（词面快路 + 洛书几何）口径，不是三路融合；232 / 470 / 30 三套数字不可混用。
+主指标：**LongMemEval-S fast 232（v0.11.6）**，Session Recall@10 **95.69%** / Turn Recall@10 **86.21%**。
+这是 fast（标准 BM25 IDF + 洛书几何）口径，不是三路融合；232 / 470 / 30 三套数字不可混用。
+同协议 BM25 基线为 94.83% / 90.52%：Session 略高 0.86pp（在 ±1.3pp 分片波动内），Turn 仍低 4.31pp；两者都不调用 LLM。
 复现必须使用**非 ML 构建**（`cargo build --release --features server`），入口：
 
 ```bash

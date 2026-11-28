@@ -1,0 +1,48 @@
+{
+  "protocol": "LongMemEval-S fast 232（同协议 BM25 基线）",
+  "mode": "bm25-only",
+  "description": "同一 250 条选取、跳过 18 条 abstention；会话级 + Turn 级注入；Top-K=10；不调用 LLM。",
+  "top_k": 10,
+  "n_evaluated": 232,
+  "session_recall_at_10": 0.9483,
+  "turn_recall_at_10": 0.9052,
+  "session_mrr": 0.8487,
+  "turn_mrr": 0.6382,
+  "per_type": {
+    "multi-session": {
+      "n": 121,
+      "session_recall_at_10": 0.9752,
+      "turn_recall_at_10": 0.9174,
+      "session_mrr": 0.8736,
+      "turn_mrr": 0.5991
+    },
+    "single-session-preference": {
+      "n": 30,
+      "session_recall_at_10": 0.7,
+      "turn_recall_at_10": 0.6667,
+      "session_mrr": 0.4545,
+      "turn_mrr": 0.2962
+    },
+    "single-session-user": {
+      "n": 64,
+      "session_recall_at_10": 1.0,
+      "turn_recall_at_10": 0.9844,
+      "session_mrr": 0.9805,
+      "turn_mrr": 0.8265
+    },
+    "temporal-reasoning": {
+      "n": 17,
+      "session_recall_at_10": 1.0,
+      "turn_recall_at_10": 0.9412,
+      "session_mrr": 0.8711,
+      "turn_mrr": 0.8118
+    }
+  },
+  "retriever": "BM25 k1=1.5 b=0.75；小写字母数字分词 + 英文停用词；无 LLM",
+  "caveats": [
+    "这是标准 BM25 基线，不是 mem0/Zep 等产品基线。",
+    "与 LRC fast 共用注入与判定代码，但检索器不同；数字只用于回答“比标准检索强多少”。",
+    "baseline 去英文停用词，结果偏保守；LRC 快路保留停用词。",
+    "不覆盖端到端问答准确率；LongMemEval 的 QA 指标需要 reader/judge。"
+  ]
+}

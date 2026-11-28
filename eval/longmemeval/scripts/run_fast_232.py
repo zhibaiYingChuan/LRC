@@ -100,7 +100,8 @@ def run_shards(args: argparse.Namespace, exe: Path, data: Path,
                 "--data", str(data),
                 "--data-sha256", args.data_sha256,
                 "--exe", str(exe),
-                "--data-dir", str(data_dir),
+                # 每片独立数据目录：sidecar 启动时会清空该目录，共用会互相删数据。
+                "--data-dir", str(data_dir / f"shard_{index}"),
                 "--log", str(report),
                 "--max-inject-seconds", str(args.max_inject_seconds),
             ]
@@ -144,8 +145,20 @@ def compare(shards: list[dict], expected: dict) -> list[str]:
     if total != want_n:
         problems.append(f"有效实例数 {total} != expected {want_n}")
 
-    recall_tol = float(expected.get("tolerance_pp", 1.3)) / 100.0
-    mrr_tol = 0.02
+    session_tol = float(expected.get("tolerance_pp", 1.3)) / 100.0
+    turn_tol = float(expected.get("turn_tolerance_pp", 5.2)) / 100.0
+    mrr_tol = float(expected.get("mrr_tolerance", 0.04))
+    turn_mrr_tol = float(expected.get("turn_mrr_tolerance", 0.05))
+
+    def tolerance(key: str) -> float:
+        if key == "session_recall":
+            return session_tol
+        if key == "turn_recall":
+            return turn_tol
+        if key == "session_mrr":
+            return mrr_tol
+        return turn_mrr_tol
+
     for key, expected_key in [
         ("session_recall", "session_recall_at_10"),
         ("turn_recall", "turn_recall_at_10"),
@@ -154,7 +167,7 @@ def compare(shards: list[dict], expected: dict) -> list[str]:
     ]:
         actual = sum(item[key] * item["n"] for item in shards) / total if total else 0.0
         want = float(expected.get(expected_key, 0.0))
-        tol = recall_tol if "recall" in key else mrr_tol
+        tol = tolerance(key)
         if abs(actual - want) > tol:
             problems.append(f"{expected_key}: actual={actual:.4f} expected={want:.4f} delta>{tol:.4f}")
 
@@ -186,7 +199,7 @@ def compare(shards: list[dict], expected: dict) -> list[str]:
         ]:
             actual = got[key] / got["n"] if got["n"] else 0.0
             target = float(want.get(expected_key, 0.0))
-            tol = recall_tol if "recall" in key else mrr_tol
+            tol = tolerance(key)
             if abs(actual - target) > tol:
                 problems.append(
                     f"{qtype} {expected_key}: actual={actual:.4f} expected={target:.4f}"

@@ -4250,6 +4250,26 @@ mod tests {
         );
     }
 
+    /// v0.11.6：标准 BM25 IDF 必须把常见词压到接近 0，稀有词保持高权重。
+    ///
+    /// 旧式 `ln((N+1)/(df+1)) + 1` 给 df=N 的常见词仍保留 1.0 分，
+    /// 在 LongMemEval 232 上导致 “what/did/with” 稀释实义词，整体被 BM25 基线反超。
+    #[test]
+    fn test_bm25_idf_downweights_common_terms() {
+        let n = 100.0;
+        let rare = bm25_idf(n, 1);
+        let common = bm25_idf(n, 100);
+        assert!(
+            rare > common,
+            "稀有词 IDF 必须高于常见词：rare={rare}, common={common}"
+        );
+        assert!(common < 0.01, "df=N 的常见词 IDF 应接近 0，实际 {common}");
+        assert!(
+            rare > 4.0,
+            "df=1/N=100 的稀有词 IDF 应显著更高，实际 {rare}"
+        );
+    }
+
     /// 2026-11-05 定位修正：deep 路**不再**做八卦硬剪除
     ///
     /// 洛书的定位是标签/组织/可视化/存储路由，不是检索剪枝。

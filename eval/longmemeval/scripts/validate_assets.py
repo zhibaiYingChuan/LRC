@@ -125,6 +125,23 @@ def check_expected(split: dict, expected: dict, problems: list[str]) -> None:
             f"[期望] n_evaluated={expected.get('n_evaluated')} 与分片 evaluated={split.get('evaluated')} 不一致",
         )
 
+    for key in ("tolerance_pp", "turn_tolerance_pp", "mrr_tolerance", "turn_mrr_tolerance"):
+        value = expected.get(key)
+        if not isinstance(value, (int, float)) or value <= 0:
+            fail(problems, f"[期望] {key} 必须是正数，实际 {value!r}")
+
+    baseline = expected.get("baseline", {})
+    if baseline:
+        baseline_path = EVAL_ROOT / "expected" / baseline.get("file", "")
+        if not baseline_path.is_file():
+            fail(problems, f"[期望] 基线文件不存在：{baseline_path.name}")
+        else:
+            base = load_json(baseline_path, problems)
+            for key in ("session_recall_at_10", "turn_recall_at_10",
+                        "session_mrr", "turn_mrr"):
+                if base and abs(float(base.get(key, 0)) - float(baseline.get(key, 0))) > 1e-6:
+                    fail(problems, f"[期望] 基线 {key} 与 bm25_232.json 不一致")
+
     logs = expected.get("provenance", {}).get("shard_logs", [])
     if len(logs) != split.get("n_shards"):
         fail(problems, f"[期望] shard_logs 数量应为 {split.get('n_shards')}，实际 {len(logs)}")
@@ -204,6 +221,55 @@ def check_expected(split: dict, expected: dict, problems: list[str]) -> None:
                 )
 
 
+def check_baseline(expected: dict, problems: list[str]) -> None:
+    """校验 BM25 基线 JSON 与其日志一致，防止基线数字漂移。"""
+    baseline = expected.get("baseline", {})
+    if not baseline:
+        return
+    base_path = EVAL_ROOT / "expected" / baseline.get("file", "")
+    log_path = EVAL_ROOT / "logs" / "bm25_232.txt"
+    if not base_path.is_file() or not log_path.is_file():
+        fail(problems, "[基线] bm25_232.json 或 logs/bm25_232.txt 不存在")
+        return
+    base = load_json(base_path, problems)
+    if not base:
+        return
+    try:
+        log = parse_log(log_path)
+    except ValueError as exc:
+        fail(problems, f"[基线] logs/bm25_232.txt 解析失败：{exc}")
+        return
+
+    if log["n"] != base.get("n_evaluated"):
+        fail(problems, f"[基线] 日志实例数 {log['n']} != json {base.get('n_evaluated')}")
+    for key, expected_key in [
+        ("session_recall", "session_recall_at_10"),
+        ("turn_recall", "turn_recall_at_10"),
+        ("session_mrr", "session_mrr"),
+        ("turn_mrr", "turn_mrr"),
+    ]:
+        want = float(base.get(expected_key, 0.0))
+        if abs(log[key] - want) > AGG_TOLERANCE:
+            fail(problems, f"[基线] 日志 {expected_key} {log[key]:.4f} != json {want:.4f}")
+
+    for qtype, want in base.get("per_type", {}).items():
+        got = log.get("per_type", {}).get(qtype)
+        if not got:
+            fail(problems, f"[基线] 日志缺少题型 {qtype}")
+            continue
+        if got["n"] != want.get("n"):
+            fail(problems, f"[基线] {qtype} 实例数 {got['n']} != json {want.get('n')}")
+        for key, expected_key in [
+            ("session_recall", "session_recall_at_10"),
+            ("turn_recall", "turn_recall_at_10"),
+            ("session_mrr", "session_mrr"),
+            ("turn_mrr", "turn_mrr"),
+        ]:
+            target = float(want.get(expected_key, 0.0))
+            if abs(got[key] - target) > AGG_TOLERANCE:
+                fail(problems, f"[基线] {qtype} {expected_key} 日志 {got[key]:.4f} != json {target:.4f}")
+
+
 def check_config(split: dict, config: dict, problems: list[str]) -> None:
     sha = config.get("dataset_sha256", "")
     if not re.fullmatch(r"[0-9a-f]{64}", sha or ""):
@@ -256,7 +322,12 @@ def check_scripts(problems: list[str]) -> None:
 
 def check_local_paths(problems: list[str]) -> None:
     suffixes = {".py", ".ps1", ".md", ".json", ".txt"}
-    paths = [p for p in EVAL_ROOT.rglob("*") if p.is_file() and p.suffix.lower() in suffixes]
+    skip_dirs = {EVAL_ROOT / "data", EVAL_ROOT / "data_eval"}
+    paths = [
+        p for p in EVAL_ROOT.rglob("*")
+        if p.is_file() and p.suffix.lower() in suffixes
+        and not any(d in p.parents for d in skip_dirs)
+    ]
     # 根目录评测文档同样是对外入口，不能带本机绝对路径。
     for name in ("BENCHMARKS.md", "REPRODUCE.md", "CLAIMS.md"):
         path = EVAL_ROOT.parent.parent / name
@@ -281,6 +352,7 @@ def main() -> int:
         check_split(split, expected, problems)
     if split and expected:
         check_expected(split, expected, problems)
+        check_baseline(expected, problems)
     if split and config:
         check_config(split, config, problems)
 
