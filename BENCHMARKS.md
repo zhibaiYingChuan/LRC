@@ -40,7 +40,7 @@
 ```bash
 python eval/longmemeval/scripts/download_data.py
 cargo build --release --features server
-pwsh eval/longmemeval/scripts/run_fast_232.ps1 -Exe target/release/code-memory-server.exe
+python eval/longmemeval/scripts/run_fast_232.py --exe target/release/code-memory-server
 ```
 
 预期输出与分题型结果见 [`eval/longmemeval/expected/fast_232.json`](eval/longmemeval/expected/fast_232.json)。
@@ -50,18 +50,44 @@ pwsh eval/longmemeval/scripts/run_fast_232.ps1 -Exe target/release/code-memory-s
 - **偏好类**：232 fast 中 `single-session-preference` Session 63.33% / Turn 46.67%（30 条），是最大短板。
 - **deep 写入成本**：ML 构建写入会强制语义编码；历史 deep 运行约 923~974s/实例，232 deep 不可行。fast 口径必须用非 ML 构建，否则会出现 404s/实例假慢。
 - **只测检索**：LongMemEval 不测 `absorb` 写入质量、合成污染、错忆代价、端到端答题。
-- **无外部基线**：尚未与 mem0 / Zep / Letta / Graphiti 做同口径对比。
+- **暂无同口径外部基线**：mem0 / Zep 公开的是 LLM 判分问答准确率，不是检索 Recall@10；
+  外部参考见第四节，不能与本表并列排名。
 
-## 四、写质量（非检索）
+## 四、外部基线
+
+**暂无同口径基线。** 目前 mem0 / Zep 公开的是 LongMemEval / LoCoMo 的**LLM 判分问答准确率**，
+不是 LRC 的 Session / Turn Recall@10；摄入、切分、检索深度、判分模型均不同。
+因此不跑别人的工具或端口，也不把不同指标放进同一张对比表。
+
+### 外部参考（不同协议，不可直接比较）
+
+| 系统 | 数据集 | 指标 | 公开值 | 协议 / 配置 | 为什么不可比 |
+|---|---|---|---:|---|---|
+| mem0 | LongMemEval 500 | LLM judge 答案准确率 | 94.4 | 当前算法，约 6,787 tokens/query | 问答准确率 ≠ 检索 Recall@10 |
+| Zep | LongMemEval 500 | LLM judge 答案准确率 | 90.2%（451/500） | reader/judge gpt-5.4，multi-scope，4,408 tokens | 同上；mem0 页面另引 Zep 71.2（GPT-4o），说明配置差异巨大 |
+| LRC | LongMemEval-S 前 250 | Session / Turn Recall@10 | 92.24% / 83.19% | fast，非 ML，Top-10，232 | 指标不同，不能与上面两行并列排名 |
+
+数据截至 2026-11-29，以官方页面为准：
+
+- mem0: [State of AI Agent Memory 2026](https://mem0.ai/blog/state-of-ai-agent-memory-2026)
+- Zep: [Benchmarks for agent memory](https://www.getzep.com/research/memory-benchmarks/)
+
+**启动同口径基线的门槛**（三者同时满足才做）：
+
+1. 对手公开**逐实例**结果或可复现的原始输出；
+2. 指标是检索 Recall@k / MRR，而不是端到端问答准确率；
+3. 数据集、Top-K、判分方式可对齐。
+
+## 五、写质量（非检索）
 
 LongMemEval 不覆盖写入。`absorb` 的判定精确率 / 召回 / 误吸收 / 幂等率
 用 [`eval/write_quality/`](eval/write_quality/README.md) 的 20 条标注用例测量；
 目前是**方法已固化、基线未跑**，不对外给数字。
 
-## 五、下一步要补的数字
+## 六、下一步要补的数字
 
 1. 232 的 **deep / fusion** 同口径结果（先解决写入成本）。
 2. 写质量基线：`absorb` 精确率/召回、误吸收率、幂等率（跑 `eval/write_quality/`）。
 3. 合成污染率、错忆代价。
 4. 端到端：写入 → 检索 → 答题，而不只是 Recall@10。
-5. 外部基线：同语料、同 Top-K、同 judge；做不了就明确写“暂无”。
+5. 外部基线：只有满足第四节三个门槛才做；否则保持“暂无同口径”。

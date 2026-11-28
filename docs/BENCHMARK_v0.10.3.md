@@ -136,15 +136,15 @@ ML 构建（`--features server,ml`）在**写入时强制做语义编码**，实
 
 ## 六、复现步骤
 
-```powershell
+```bash
 # 1. 构建非 ML 二进制
 cargo build --release --bin code-memory-server --features server
 
 # 2. 下载数据（自动校验 SHA256）
 python eval/longmemeval/scripts/download_data.py
 
-# 3. 运行 232 有效实例（3 分片）
-pwsh eval/longmemeval/scripts/run_fast_232.ps1 -Exe target/release/code-memory-server.exe
+# 3. 运行 232 有效实例（3 分片，跨平台）
+python eval/longmemeval/scripts/run_fast_232.py --exe target/release/code-memory-server
 
 # 4. 结果
 #    eval/longmemeval/logs/fast_232_s{0,1,2}.log

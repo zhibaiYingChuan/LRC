@@ -200,7 +200,7 @@ mod win_tray {
     }
 
     fn add_tray_icon(hwnd: HWND) {
-        let tooltip: Vec<u16> = OsStr::new("Loong Recall - AI 永久记忆系统")
+        let tooltip: Vec<u16> = OsStr::new("Loong Recall - 本地 AI 记忆库")
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();

@@ -9,7 +9,7 @@
 
 | 项 | 要求 |
 |---|---|
-| OS | Windows 10/11（当前脚本为 PowerShell；macOS/Linux 可用 `pwsh`） |
+| OS | Windows / macOS / Linux（主入口为 Python；Windows 可选用 PowerShell 别名） |
 | Rust | 1.99.0（与发布流水线一致） |
 | Python | 3.10+，仅标准库 + `numpy` |
 | 磁盘 | ≥ 1.5GB（数据集 277MB + 数据目录 + 二进制） |
@@ -44,11 +44,11 @@ python eval/longmemeval/scripts/download_data.py
 ## 四、运行
 
 ```bash
-pwsh eval/longmemeval/scripts/run_fast_232.ps1 \
-  -Exe target/release/code-memory-server.exe
+python eval/longmemeval/scripts/run_fast_232.py \
+  --exe target/release/code-memory-server
 ```
 
-Windows PowerShell 5：
+Windows 用 `.exe`；PowerShell 5 也可用别名：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File eval/longmemeval/scripts/run_fast_232.ps1 `
@@ -102,7 +102,7 @@ shasum -a 256 lrc-desktop-vX.Y.Z-...
 ## 七、常见问题
 
 **注入很慢（>30s/实例）**
-：用了 ML 构建。改用 `--features server` 重新构建；或显式 `-MaxInjectSeconds 0` 关闭护栏（不推荐，数字会不可比）。
+：用了 ML 构建。改用 `--features server` 重新构建；或显式 `--max-inject-seconds 0` 关闭护栏（不推荐，数字会不可比）。
 
 **数据集 SHA256 不匹配**
 ：下载到了不同版本/截断文件。删除 `eval/longmemeval/data/longmemeval_s_cleaned.json` 后重跑 `download_data.py`。

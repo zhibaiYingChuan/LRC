@@ -23,12 +23,13 @@ python eval/longmemeval/scripts/download_data.py
 # 2) 构建非 ML sidecar
 cargo build --release --features server
 
-# 3) 跑 232（3 分片并行）
-pwsh eval/longmemeval/scripts/run_fast_232.ps1 \
-  -Exe target/release/code-memory-server.exe
+# 3) 跑 232（3 分片并行，跨平台）
+python eval/longmemeval/scripts/run_fast_232.py \
+  --exe target/release/code-memory-server
 
-# Windows PowerShell 5 也可直接运行：
-# powershell -ExecutionPolicy Bypass -File eval/longmemeval/scripts/run_fast_232.ps1
+# Windows 用 .exe；也可用 PowerShell 别名：
+# powershell -ExecutionPolicy Bypass -File eval/longmemeval/scripts/run_fast_232.ps1 `
+#   -Exe target/release/code-memory-server.exe
 ```
 
 结果日志写到 `eval/longmemeval/logs/fast_232_s{0,1,2}.log`，脚本末尾会打印加权汇总。
@@ -62,7 +63,8 @@ pwsh eval/longmemeval/scripts/run_fast_232.ps1 \
 | 路径 | 作用 |
 |---|---|
 | `scripts/lrc_fair_eval_v3.py` | 评测器（公平注入 + 检索 + 指标） |
-| `scripts/run_fast_232.ps1` | 三分片启动与加权汇总 |
+| `scripts/run_fast_232.py` | 跨平台复现入口（3 分片、SHA、expected 比对） |
+| `scripts/run_fast_232.ps1` | Windows 别名，仅透传参数 |
 | `scripts/make_splits.py` | 生成可审计分片清单 |
 | `scripts/download_data.py` | 数据集下载 + SHA256 校验 |
 | `splits/fast_232.json` | 250 条实例、abstention、分片、题型分布 |

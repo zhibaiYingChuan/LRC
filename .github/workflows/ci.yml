@@ -158,7 +158,9 @@ jobs:
         with:
           python-version: '3.x'
       - name: 校验 LongMemEval 232 复现包
-        run: python eval/longmemeval/scripts/validate_assets.py
+        run: |
+          python eval/longmemeval/scripts/validate_assets.py
+          python eval/longmemeval/scripts/run_fast_232.py --help > /dev/null
 
   # ════════════════════════════════════════════════════════════
   # Job 2: Clippy 静态检查（拒绝 warnings）

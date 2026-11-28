@@ -302,7 +302,11 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 
 主指标：**LongMemEval-S fast 232（v0.10.3）**，Session Recall@10 **92.24%** / Turn Recall@10 **83.19%**。
 这是 fast（词面快路 + 洛书几何）口径，不是三路融合；232 / 470 / 30 三套数字不可混用。
-复现必须使用**非 ML 构建**（`cargo build --release --features server`）。
+复现必须使用**非 ML 构建**（`cargo build --release --features server`），入口：
+
+```bash
+python eval/longmemeval/scripts/run_fast_232.py --exe target/release/code-memory-server
+```
 
 ## 文档
 
