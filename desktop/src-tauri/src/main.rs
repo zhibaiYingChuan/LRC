@@ -563,7 +563,7 @@ fn main() {
                                             serde_json::json!({
                                                 "error": e,
                                                 "message": format!(
-                                                    "检测到残留 LRC 进程但无法连接（可能已卡死）。\n请执行以下步骤清理：\n1. 打开任务管理器结束所有 code-memory-server.exe 进程\n2. 删除锁文件：{home}\\.loong-recall\\global\\data\\.lrc.lock\n   或 {home}\\.loong-recall\\projects\\*\\data\\.lrc.lock\n3. 重新打开 LRC 桌面端",
+                                                    "检测到残留 LRC 进程但无法连接（可能已卡死）。\n请执行以下步骤清理：\n1. 打开任务管理器结束所有 lrc-sidecar.exe（开发版为 code-memory-server.exe）进程\n2. 删除锁文件：{home}\\.loong-recall\\global\\data\\.lrc.lock\n   或 {home}\\.loong-recall\\projects\\*\\data\\.lrc.lock\n3. 重新打开 LRC 桌面端",
                                                     home = home_dir
                                                 )
                                             }),

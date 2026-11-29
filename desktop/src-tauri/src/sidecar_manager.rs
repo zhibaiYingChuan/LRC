@@ -110,6 +110,16 @@ const HEALTH_CHECK_CONNECT_TIMEOUT_MS: u64 = 800;
 ///    （即 sidecar 有 90s 时间完成绑定并接受连接，远超实测 1.5s 需求）。
 /// 上限仍存在（不取消），避免真正卡死时无限等待。
 const HEALTH_CHECK_TOTAL_BUDGET_SECS: u64 = 90;
+
+/// 健康检查进度百分比（0~95）。
+///
+/// **必须用 u32 计算**：`HEALTH_CHECK_MAX_ATTEMPTS` 已从 20 提升到 60，
+/// 旧实现 `attempt as u8 * 5` 在 attempt ≥ 52 时溢出 u8；发布版开启了
+/// `overflow-checks`，会直接 panic=abort（用户表现为桌面端"闪退"）。
+/// 改用 `saturating_mul` + u32，任何轮次都不会溢出。
+fn health_check_progress(attempt: u32) -> u8 {
+    attempt.saturating_mul(5).min(95) as u8
+}
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1181,6 +1191,11 @@ impl SidecarManager {
         let health_deadline =
             tokio::time::Instant::now() + Duration::from_secs(HEALTH_CHECK_TOTAL_BUDGET_SECS);
         let client = reqwest::Client::builder()
+            // 本机 sidecar：绝不能走系统代理。
+            // Windows 系统代理若未把 localhost 加入绕过列表，/health 会被代理
+            // 吞掉并返回 404 ⇒ 健康检查永远失败、探测不到已运行实例、最终触发
+            // E008 提示甚至健康检查超时（v0.11.7 闪退的触发条件之一）。
+            .no_proxy()
             .timeout(Duration::from_secs(HEALTH_CHECK_REQUEST_TIMEOUT_SECS))
             // ★v0.9.9 根因修复：连接阶段单独设短超时。
             // 本机实测「连接未监听端口需 ~2.05s 才失败」，若不约束，
@@ -1213,7 +1228,7 @@ impl SidecarManager {
             if let Some(tx) = progress_tx {
                 let _ = tx.try_send(StartProgress::new(
                     "health_check",
-                    (attempt as u8 * 5).min(95),
+                    health_check_progress(attempt),
                     format!("健康检查第 {attempt}/{HEALTH_CHECK_MAX_ATTEMPTS} 次"),
                 ));
             }
@@ -1229,7 +1244,8 @@ impl SidecarManager {
                         tracing::warn!(
                             "v0.8.17：sidecar PID={pid} 在健康检查期间因单例锁冲突退出（exit code 2）"
                         );
-                        let existing_port = Self::find_healthy_sidecar_port(start_port).await;
+                        let existing_port =
+                            Self::find_healthy_sidecar_port_with_grace(start_port).await;
                         return Err(SidecarStartError::SingletonConflict { pid, existing_port });
                     }
 
@@ -1366,6 +1382,25 @@ impl SidecarManager {
         None
     }
 
+    /// 单例冲突后的**宽限探测**：已有实例可能仍在加载（大库 + ML 模型可达数十秒）。
+    ///
+    /// v0.11.8 修复：旧逻辑只探测一次（最坏 2s），已有实例尚未就绪就判定
+    /// "不可达僵尸"，触发 E008 提示并反复拉起必然退出（exit code 2）的新进程。
+    /// 现在给它 15s 宽限期，期间每 500ms 探测一次；一旦健康就返回端口，静默复用。
+    async fn find_healthy_sidecar_port_with_grace(start_port: u16) -> Option<u16> {
+        const SINGLETON_GRACE_SECS: u64 = 15;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(SINGLETON_GRACE_SECS);
+        loop {
+            if let Some(port) = Self::find_healthy_sidecar_port(start_port).await {
+                return Some(port);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     /// v0.5.16 新增：快速检查指定端口上的 sidecar 是否健康
     ///
     /// 仅检查单个端口（非扫描），适用于状态查询时的快速验证。
@@ -1375,6 +1410,8 @@ impl SidecarManager {
     /// 否则返回 None。
     pub async fn check_sidecar_health(port: u16) -> Option<ProbedSidecar> {
         let client = reqwest::Client::builder()
+            // 本机 sidecar：绕过系统代理（理由见 wait_for_health 同处注释）。
+            .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
             .ok()?;
@@ -1426,6 +1463,8 @@ impl SidecarManager {
     pub async fn probe_existing_sidecar() -> Vec<ProbedSidecar> {
         // 短超时：端口未开放时应快速失败，避免 100 个端口顺序等待
         let client = match reqwest::Client::builder()
+            // 本机 sidecar：绕过系统代理（理由见 wait_for_health 同处注释）。
+            .no_proxy()
             .timeout(Duration::from_millis(500))
             .build()
         {
@@ -1754,6 +1793,18 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Instant;
+
+    /// 回归：健康检查进度在最大轮次下不得溢出。
+    ///
+    /// v0.11.8 闪退根因：旧实现 `attempt as u8 * 5` 在 attempt ≥ 52 时溢出，
+    /// 发布版 `overflow-checks` 直接 panic=abort（0xc0000409）。
+    #[test]
+    fn health_check_progress_never_overflows() {
+        assert_eq!(health_check_progress(1), 5);
+        assert_eq!(health_check_progress(19), 95);
+        assert_eq!(health_check_progress(52), 95);
+        assert_eq!(health_check_progress(HEALTH_CHECK_MAX_ATTEMPTS), 95);
+    }
 
     #[test]
     fn test_sidecar_identity_mismatch_is_rejected() {

@@ -1262,6 +1262,8 @@ pub async fn save_llm_config(
     let sidecar_port = *store.sidecar_port.lock().await;
     if let Some(port) = sidecar_port {
         let client = reqwest::Client::builder()
+            // 本机 sidecar：绕过系统代理（localhost 被代理拦截会导致请求 404）。
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(3))
             .build()
             .unwrap_or_default();
@@ -1299,6 +1301,8 @@ pub async fn clear_llm_config(store: State<'_, AppStore>) -> Result<LlmConfigRes
     let sidecar_port = *store.sidecar_port.lock().await;
     if let Some(port) = sidecar_port {
         let client = reqwest::Client::builder()
+            // 本机 sidecar：绕过系统代理（localhost 被代理拦截会导致请求 404）。
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(3))
             .build()
             .unwrap_or_default();
@@ -2655,6 +2659,8 @@ pub async fn verify_setup(store: State<'_, AppStore>) -> Result<VerifySetupResul
             // v0.5.6 修复 M-7：添加 3 秒超时，避免防火墙 DROP 规则导致永久阻塞
             let health_url = format!("http://127.0.0.1:{port}/health");
             let client = reqwest::Client::builder()
+                // 本机 sidecar：绕过系统代理（localhost 被代理拦截会导致健康检查误判）。
+                .no_proxy()
                 .timeout(std::time::Duration::from_secs(3))
                 .build()
                 .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
@@ -2777,6 +2783,8 @@ pub async fn open_data_dir(store: State<'_, AppStore>) -> Result<String, String>
     if let Some(port) = sidecar_port {
         let url = format!("http://127.0.0.1:{port}/v1/trust/data-location");
         match reqwest::Client::builder()
+            // 本机 sidecar：绕过系统代理（localhost 被代理拦截会导致请求 404）。
+            .no_proxy()
             .timeout(std::time::Duration::from_secs(3))
             .build()
             .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?
