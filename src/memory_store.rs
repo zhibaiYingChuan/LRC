@@ -7965,6 +7965,12 @@ impl<P: Persistence> MemoryStore<P> {
             .iter()
             .map(|m| m.as_ref())
             .filter(|m| m.is_image())
+            // 与文本检索同一可见性口径：过期记忆与被抑制/取代的记忆不得进入
+            // 候选集，否则图片会在"已过期/已遗忘"后仍被搜出来。
+            // 隐私级别不在此过滤：LocalTrusted 部署下所有记忆本就同域可见，
+            // 过滤条件必须与主检索一致，不能只在多模态路径上另造一套语义。
+            .filter(|m| !m.is_expired())
+            .filter(|m| self.lifecycle_allows(&m.id))
             .filter(|m| match project {
                 Some(p) => m.project.as_deref() == Some(p),
                 None => true,

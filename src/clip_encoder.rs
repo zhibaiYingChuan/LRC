@@ -45,7 +45,11 @@ pub const CLIP_MODEL_DIR_NAME: &str = "laion--CLIP-ViT-B-32-laion2B-s34B-b79K";
 pub const CLIP_WEIGHTS_FILE: &str = "model.safetensors";
 /// 分词器文件名。
 pub const CLIP_TOKENIZER_FILE: &str = "tokenizer.json";
-/// 权重文件大小（用于下载进度与"是否完整"判断；允许 ±2% 误差）。
+/// 权重文件大小（用于下载进度与"是否完整"判断；**必须精确相等**）。
+///
+/// 早期实现留了 ±2% 容差，理由是"镜像 Content-Length 可能不同"；但该文件在
+/// HF 仓库中大小固定，容差只会让**截断的下载**（2% ≈ 12 MB 权重缺失）被误判
+/// 为就绪：加载时才报错，而下载入口又会因"已就绪"拒绝重下，用户无法自愈。
 pub const CLIP_WEIGHTS_BYTES: u64 = 605_157_884;
 /// 输入图像边长（ViT-B/32 固定 224）。
 pub const CLIP_IMAGE_SIZE: usize = 224;
@@ -61,7 +65,7 @@ pub const CLIP_ESTIMATED_RAM_MB: u32 = 1024;
 
 /// CLIP 图像归一化参数（OpenAI CLIP 官方常量）。
 const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
-const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_1];
+const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
 
 static DISABLED: AtomicBool = AtomicBool::new(false);
 static DISABLED_INIT: Once = Once::new();
@@ -170,16 +174,14 @@ pub fn model_dir() -> PathBuf {
     base.join(CLIP_MODEL_DIR_NAME)
 }
 
-/// 权重与分词器是否就绪（大小检查容忍 ±2%，避免镜像 Content-Length 差异误判）。
+/// 权重与分词器是否就绪（权重字节数必须**精确等于** [`CLIP_WEIGHTS_BYTES`]）。
 pub fn files_ready_in(dir: &Path) -> bool {
     let weights = dir.join(CLIP_WEIGHTS_FILE);
     let tokenizer = dir.join(CLIP_TOKENIZER_FILE);
     let Ok(meta) = std::fs::metadata(&weights) else {
         return false;
     };
-    let expected = CLIP_WEIGHTS_BYTES;
-    let tolerance = expected / 50; // 2%
-    if meta.len() + tolerance < expected || meta.len() > expected + tolerance {
+    if meta.len() != CLIP_WEIGHTS_BYTES {
         return false;
     }
     std::fs::metadata(&tokenizer)
@@ -279,6 +281,13 @@ pub fn get_or_load() -> Result<Arc<ClipEncoder>, String> {
         Ok(encoder) => {
             let encoder = Arc::new(encoder);
             let mut state = STATE.write().unwrap_or_else(|e| e.into_inner());
+            // v0.11.7 审查修复（P1）：加载耗时数秒，期间用户可能点了"禁用"。
+            // `set_disabled` 先置 DISABLED 再 `unload()`；若此处不复查，
+            // 加载线程会把 `loaded` 写回，禁用后仍常驻约 1 GB 且再无路径卸载。
+            // 复查与写入必须在同一把写锁内：`unload()` 也持该锁，二者必有先后。
+            if is_disabled() {
+                return Err("视觉模型已被禁用（可在维护页重新启用）".to_string());
+            }
             state.loaded = Some(Arc::clone(&encoder));
             state.error = None;
             Ok(encoder)
@@ -372,8 +381,21 @@ impl ClipEncoder {
 }
 
 /// 图片预处理：短边缩放到 224 → 中心裁剪 224×224 → RGB → CLIP 均值/方差归一化。
+///
+/// 解码前显式设置 [`image::Limits`]：资产上传上限是 10 MiB，但**压缩比可以极高**
+/// （例如几百 KB 的 PNG 解压成 5 万 × 5 万像素，解码后需数十 GB 内存）。
+/// 若不限制，一张恶意/异常图片就能把 sidecar 打爆。限制按真实照片留足余量：
+/// 16384 边长 + 256 MiB 解码分配，远超 224 推理需求，又足以拦住解压炸弹。
 pub(crate) fn preprocess_image(path: &Path, device: &Device) -> Result<Tensor, String> {
-    let image = image::open(path).map_err(|e| format!("解码图片失败: {e}"))?;
+    let mut reader = image::ImageReader::open(path).map_err(|e| format!("打开图片失败: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|e| format!("解码图片失败（或超出尺寸/内存限制）: {e}"))?;
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
         return Err("图片尺寸为 0".to_string());

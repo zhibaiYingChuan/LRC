@@ -1299,6 +1299,10 @@ async fn fetch_daoti_navigation_with_base(
     };
     let url = format!("{}/deduce", base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        // 本机符号层服务（默认 127.0.0.1:3222/3223）：绝不能走系统代理。
+        // Windows 系统代理若未把 localhost 加入绕过列表，请求会被代理吞掉并返回
+        // 404，表现为"服务明明在线却永远降态"——这类故障无日志、极难排查。
+        .no_proxy()
         // 连接 + 读超时 2s：daemon 挂起时不拖慢检索主链路
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(2))
@@ -1355,6 +1359,8 @@ async fn post_daoti_reflect_with_base(
     };
     let url = format!("{}/reflect", base.trim_end_matches('/'));
     let client = match reqwest::Client::builder()
+        // 本机服务：绕过系统代理（理由见 `/deduce` 同处注释）。
+        .no_proxy()
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(2))
         .build()
@@ -1449,6 +1455,8 @@ async fn fetch_daoti_cycle_with_base(
     };
     let url = format!("{}/cycle", base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        // 本机服务：绕过系统代理（理由见 `/deduce` 同处注释）。
+        .no_proxy()
         // ★超时给 4s（比 /deduce 的 2s 宽）：/cycle 内含一次 BGE 编码 +
         //   最多 6 次结构距离 BFS，比纯导航推导重。但仍**必须**有上限——
         //   道体挂起时绝不能拖慢检索主链路（承"绝不拖累用户可见请求"）。
@@ -1533,6 +1541,8 @@ async fn fetch_daoti_build_edges_with_base(
     };
     let url = format!("{}/build_edges", base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        // 本机服务：绕过系统代理（理由见 `/deduce` 同处注释）。
+        .no_proxy()
         // 内含一次批量 BGE 编码（max_seeds 条）⇒ 比 /cycle 更重，给 6s。
         // 但仍必须有上限：道体挂起绝不能拖慢检索主链路。
         .connect_timeout(std::time::Duration::from_secs(2))
@@ -4817,6 +4827,10 @@ const CLIP_MODEL_ID_STR: &str = "laion/CLIP-ViT-B-32-laion2B-s34B-b79K";
 const CLIP_MODEL_DIR_NAME_STR: &str = "laion--CLIP-ViT-B-32-laion2B-s34B-b79K";
 
 /// 视觉模型目录（非 ml 构建也能计算，供下载/删除/状态共用）。
+///
+/// 两条构建路径必须解析到**同一目录**：`LRC_CLIP_MODEL_DIR` 优先，
+/// 其次 `LRC_MODELS_DIR`/默认模型目录。否则 ml 构建把模型下到 A 目录、
+/// 非 ml 构建的状态接口去 B 目录找，用户会看到"已下载却显示未下载"。
 fn clip_model_dir_path() -> PathBuf {
     #[cfg(feature = "ml")]
     {
@@ -4824,23 +4838,26 @@ fn clip_model_dir_path() -> PathBuf {
     }
     #[cfg(not(feature = "ml"))]
     {
+        if let Ok(dir) = std::env::var("LRC_CLIP_MODEL_DIR") {
+            if !dir.trim().is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
         crate::engine::model_resolver::default_models_dir().join(CLIP_MODEL_DIR_NAME_STR)
     }
 }
 
-/// 视觉模型文件是否完整（权重大小 ±2% + 分词器存在）。
+/// 视觉模型文件是否完整（权重字节数**精确等于** 605,157,884 + 分词器存在）。
 ///
 /// 与 `clip_encoder::files_ready_in` 同一判据；放在这里使非 ml 构建的
 /// 状态/下载接口也能复用，且下载入口可先判"已完成"再决定是否发起任务。
+/// **不接受容差**：容差会让截断下载被误判为就绪，且下载入口会拒绝重下。
 fn clip_model_ready(dir: &std::path::Path) -> bool {
     const EXPECTED: u64 = 605_157_884;
-    let tolerance = EXPECTED / 50;
-    let Ok(meta) = std::fs::metadata(dir.join("model.safetensors")) else {
-        return false;
-    };
-    meta.len() + tolerance >= EXPECTED
-        && meta.len() <= EXPECTED + tolerance
-        && dir.join("tokenizer.json").is_file()
+    match std::fs::metadata(dir.join("model.safetensors")) {
+        Ok(meta) => meta.len() == EXPECTED && dir.join("tokenizer.json").is_file(),
+        Err(_) => false,
+    }
 }
 
 /// 可用的嵌入模型白名单
@@ -5337,17 +5354,20 @@ async fn clip_status_handler() -> (StatusCode, Json<serde_json::Value>) {
     {
         let dir = clip_model_dir_path();
         let downloaded = clip_model_ready(&dir);
+        // 非 ml 构建**永远**返回 `unavailable`：即使磁盘上有完整模型文件，
+        // 本二进制也没有推理代码，谎报 `ready` 只会让前端引导用户去"启用"，
+        // 然后必然失败。`downloaded` 仅用于如实展示磁盘占用/是否已下载。
         (
             StatusCode::OK,
             Json(serde_json::json!({
-                "state": if downloaded { "ready" } else { "not_downloaded" },
+                "state": "unavailable",
                 "model_id": CLIP_MODEL_ID_STR,
                 "model_dir": dir.to_string_lossy(),
                 "downloaded": downloaded,
                 "loaded": false,
                 "disabled": false,
                 "downloading": downloading,
-                "disk_bytes": 0,
+                "disk_bytes": dir_disk_bytes(&dir),
                 "expected_disk_bytes": 607_500_000u64,
                 "ram_estimate_mb": 1024,
                 "message": "当前构建未启用 ML（--features ml），视觉模型不可加载"
@@ -5356,7 +5376,38 @@ async fn clip_status_handler() -> (StatusCode, Json<serde_json::Value>) {
     }
 }
 
+/// 目录内文件字节数合计（非 ml 构建展示磁盘占用用；不递归子目录）。
+#[cfg(not(feature = "ml"))]
+fn dir_disk_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
+}
+
 /// POST /api/clip/download — 后台下载视觉模型（约 577 MB）。
+///
+/// 非 ml 构建直接 400：下载 577 MB 却没有任何推理代码，只会浪费用户磁盘与流量。
+#[cfg(not(feature = "ml"))]
+async fn clip_download_handler(
+    Json(_body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "success": false,
+            "message": "当前构建未启用 ML（--features ml），视觉模型不可加载，已拒绝下载"
+        })),
+    )
+}
+
+/// POST /api/clip/download — 后台下载视觉模型（约 577 MB）。
+#[cfg(feature = "ml")]
 async fn clip_download_handler(
     Json(body): Json<serde_json::Value>,
 ) -> (StatusCode, Json<serde_json::Value>) {

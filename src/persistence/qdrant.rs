@@ -665,63 +665,89 @@ impl Persistence for QdrantPersistence {
         // v0.9.11（G5 / CR-18）：**同时追加落盘** —— 否则兜底只活在内存里，重启即丢
         self.append_fallback_wal(&FallbackRecord::Memory(Box::new(memory.clone())));
 
-        // 如果有洛书向量，写入 Qdrant
-        if let Some(lv) = memory.luoshu_vector.as_ref() {
-            let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-                PersistenceError::Io(std::io::Error::other(
-                    "QdrantPersistence 需要在 tokio 运行时上下文中使用",
-                ))
-            })?;
+        // 写入 Qdrant。
+        //
+        // v0.11.7 修复（多模态审查 P1-3）：`payload_to_memory` 从 Qdrant 载入时
+        // 有意把 `luoshu_vector` 置空（约定"载入时不带向量，由 save 时重算"）。
+        // 若此处因"无向量"直接跳过远端，`clip_vector` 的补算只会落本地兜底 WAL；
+        // 下次启动 Qdrant 有数据时以远端为准 ⇒ 补算结果被**静默丢弃**。
+        // 故无向量时改为**只更新 payload**（不动点上的向量），有向量时仍走 upsert。
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                // 无 tokio 运行时（部分单测/同步调用）：保持旧行为，只写本地兜底 WAL。
+                // 有向量时仍按原契约报错，避免"以为写了远端"的假成功。
+                if memory.luoshu_vector.is_some() {
+                    return Err(PersistenceError::Io(std::io::Error::other(
+                        "QdrantPersistence 需要在 tokio 运行时上下文中使用",
+                    )));
+                }
+                None
+            }
+        };
 
-            let point = QdrantPoint {
-                id: memory.id.clone(),
-                vector: lv.to_vec(),
-                payload: serde_json::json!({
-                    // ═══ v0.9.11（G2）：**整条记忆的 JSON**（结构性修复 CR-17）═══
-                    //
-                    // 修复前这里**只存 10 个字段**，读回时把 `created_at`/`updated_at`/
-                    // `last_accessed` **无条件重置为 `now()`**，并丢弃 `ttl_days`/`source`/
-                    // `source_ids`/`confidence`/`information_gain`/`resolution`/`session_id`/
-                    // `user_id`/`version`/`version_history` ⇒ 每次重载"记忆变新"、
-                    // 衰减与事件顺序推理全部失真。
-                    //
-                    // 现在把**整条记忆**序列化进 payload，读回时用 serde 还原
-                    // ⇒ 与 JSON 后端获得同一性质：**字段不可能因白名单不全而丢失**。
-                    "memory_json": memory,
-                    // ═══ 以下为 Qdrant 侧**索引/过滤**用的冗余字段（保持向后兼容）═══
-                    // 它们与 memory_json 冗余是**有意**的：Qdrant 需要用它们做原生过滤，
-                    // 而重建完整对象一律以 memory_json 为准。
-                    "content": memory.content,
-                    "memory_type": memory.memory_type.as_str(),
-                    "importance": memory.importance.value(),
-                    "project": memory.project,
-                    "tags": memory.tags,
-                    "bagua_index": memory.bagua_index,
-                    "bagua_category": memory.bagua_category,
-                    "topological_depth": memory.topological_depth,
-                    "privacy_level": memory.privacy_level.as_str(),
-                    // 事件维度：共同经历（event_id）与实体关联（entities）
-                    // 缺此二者会导致重载后"同源/共享实体"关联全部丢失
-                    "event_id": memory.event_id,
-                    "entities": memory.entities,
-                }),
-            };
-
-            let url = format!(
-                "{}/collections/{}/points",
-                self.config.endpoint, self.config.collection
-            );
-
-            let body = QdrantUpsertRequest {
-                points: vec![point],
-            };
+        if let Some(handle) = handle {
+            let payload = serde_json::json!({
+                // ═══ v0.9.11（G2）：**整条记忆的 JSON**（结构性修复 CR-17）═══
+                //
+                // 修复前这里**只存 10 个字段**，读回时把 `created_at`/`updated_at`/
+                // `last_accessed` **无条件重置为 `now()`**，并丢弃 `ttl_days`/`source`/
+                // `source_ids`/`confidence`/`information_gain`/`resolution`/`session_id`/
+                // `user_id`/`version`/`version_history` ⇒ 每次重载"记忆变新"、
+                // 衰减与事件顺序推理全部失真。
+                //
+                // 现在把**整条记忆**序列化进 payload，读回时用 serde 还原
+                // ⇒ 与 JSON 后端获得同一性质：**字段不可能因白名单不全而丢失**。
+                "memory_json": memory,
+                // ═══ 以下为 Qdrant 侧**索引/过滤**用的冗余字段（保持向后兼容）═══
+                // 它们与 memory_json 冗余是**有意**的：Qdrant 需要用它们做原生过滤，
+                // 而重建完整对象一律以 memory_json 为准。
+                "content": memory.content,
+                "memory_type": memory.memory_type.as_str(),
+                "importance": memory.importance.value(),
+                "project": memory.project,
+                "tags": memory.tags,
+                "bagua_index": memory.bagua_index,
+                "bagua_category": memory.bagua_category,
+                "topological_depth": memory.topological_depth,
+                "privacy_level": memory.privacy_level.as_str(),
+                // 事件维度：共同经历（event_id）与实体关联（entities）
+                // 缺此二者会导致重载后"同源/共享实体"关联全部丢失
+                "event_id": memory.event_id,
+                "entities": memory.entities,
+            });
 
             let client = self.client.clone();
             // v0.5.4 修复 C05：Qdrant 写入错误不再静默丢弃，改为传播错误
             // 用户需要知道数据是否真正写入成功，而非被"假成功"误导
-            let response = handle
-                .block_on(async move { client.put(&url).json(&body).send().await })
-                .map_err(|e| PersistenceError::Other(format!("Qdrant 网络请求失败: {e}")))?;
+            let response = if let Some(lv) = memory.luoshu_vector.as_ref() {
+                let point = QdrantPoint {
+                    id: memory.id.clone(),
+                    vector: lv.to_vec(),
+                    payload,
+                };
+                let url = format!(
+                    "{}/collections/{}/points",
+                    self.config.endpoint, self.config.collection
+                );
+                let body = QdrantUpsertRequest {
+                    points: vec![point],
+                };
+                handle.block_on(async move { client.put(&url).json(&body).send().await })
+            } else {
+                // 只更新 payload：Qdrant 对不存在的点不做任何动作（返回成功），
+                // 这些记忆的完整内容仍由本地兜底 WAL 持有。
+                let url = format!(
+                    "{}/collections/{}/points/payload",
+                    self.config.endpoint, self.config.collection
+                );
+                let body = serde_json::json!({
+                    "payload": payload,
+                    "points": [memory.id.clone()],
+                });
+                handle.block_on(async move { client.post(&url).json(&body).send().await })
+            }
+            .map_err(|e| PersistenceError::Other(format!("Qdrant 网络请求失败: {e}")))?;
 
             if !response.status().is_success() {
                 return Err(PersistenceError::Other(format!(

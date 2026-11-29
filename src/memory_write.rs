@@ -118,8 +118,11 @@ impl MemoryWriteInput {
             m.asset_mime = self.asset_mime;
             m.asset_size = self.asset_size;
             m.asset_uri = self.asset_uri;
-            m.caption = self.caption.filter(|s| !s.trim().is_empty());
         }
+        // caption 独立于资产存在：`allow_missing_asset` 降级时资产字段会被清空，
+        // 但说明文字仍是**确定性的中文检索通道**（CLIP 文本塔对中文不可靠），
+        // 若跟着资产一起丢，用户写的描述就永久失效了。
+        m.caption = self.caption.filter(|s| !s.trim().is_empty());
         if let Some(ts) = self.source_timestamp {
             m = m.with_created_at(ts);
         }
@@ -489,6 +492,23 @@ mod tests {
         assert!(!m.is_image());
         assert!(m.modality.is_none());
         assert!(m.clip_vector.is_none());
+    }
+
+    /// P1-2：资产缺失降级（`allow_missing_asset`）时，caption 必须保留。
+    ///
+    /// 说明文字是确定性的中文检索通道；若跟着资产一起被清空，
+    /// 用户写的描述会永久失效，且没有任何报错提示。
+    #[test]
+    fn into_memory_keeps_caption_without_asset() {
+        let input = MemoryWriteInput {
+            content: "一张图".into(),
+            caption: Some("西湖日落".into()),
+            ..Default::default()
+        };
+        let m = input.into_memory();
+        assert!(m.asset_hash.is_none());
+        assert!(m.modality.is_none(), "无资产不得标记为图片");
+        assert_eq!(m.caption.as_deref(), Some("西湖日落"));
     }
 
     /// v0.11.7 多模态：资产合并**只补全、不覆盖**（避免相似合并吞掉已有图片引用）

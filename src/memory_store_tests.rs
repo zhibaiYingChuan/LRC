@@ -9612,4 +9612,36 @@ mod tests {
         assert_eq!(target.content, "待补算图");
         assert_eq!(target.version, 1, "补算不得虚增版本号");
     }
+
+    /// P1-4：过期与被抑制的图片不得进入多模态候选。
+    ///
+    /// 多模态检索曾只过滤 `is_image()`，导致"已过期/已遗忘"的图片仍能被搜出来，
+    /// 与文本检索的可见性口径不一致。
+    #[test]
+    fn 多模态检索_排除过期与已抑制图片() {
+        let (_dir, store) = make_store();
+
+        let mut expired = image_memory("过期照片", "西湖日落", None);
+        expired.ttl_days = Some(1);
+        expired.created_at = Utc::now() - Duration::days(3);
+        store.remember(expired).expect("写入过期图");
+
+        let suppressed = store
+            .remember(image_memory("已抑制照片", "西湖夜景", None))
+            .expect("写入已抑制图");
+        assert!(
+            store.mark_lifecycle_suppressed(&suppressed.id, Utc::now().timestamp_millis() as u64),
+            "抑制标记应生效"
+        );
+
+        store
+            .remember(image_memory("正常照片", "西湖清晨", None))
+            .expect("写入正常图");
+
+        let hits = store
+            .multimodal_search("西湖", None, 10, None, 1.0, 0.0)
+            .expect("检索");
+        assert_eq!(hits.len(), 1, "过期/被抑制的图片不得出现在结果中");
+        assert_eq!(hits[0].memory.content, "正常照片");
+    }
 }
