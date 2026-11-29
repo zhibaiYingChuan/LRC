@@ -591,6 +591,10 @@ mod api_contracts_tests {
             created_at: "2026-07-29T00:00:00Z".to_string(),
             event_id: None,
             entities: Vec::new(),
+            modality: None,
+            asset_hash: None,
+            asset_mime: None,
+            caption: None,
             why: None,
         };
         let json = serde_json::to_value(&mem).expect("序列化失败");
@@ -9348,6 +9352,10 @@ mod recall_dedup_tests {
             created_at: "2026-11-08T00:00:00Z".to_string(),
             event_id: None,
             entities: Vec::new(),
+            modality: None,
+            asset_hash: None,
+            asset_mime: None,
+            caption: None,
             why: None,
         }
     }

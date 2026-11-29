@@ -230,6 +230,25 @@ pub mod arch_config;
 /// 嵌入模型 ID 单一真源（Layer 1 中立，无 feature 门控，供 Layer 1/Layer 2 共用）
 pub mod model_ids;
 
+/// 多模态图片资产存储（v0.11.7，Layer 1）
+///
+/// 内容寻址 + 魔数嗅探 + 路径穿越防护 + 原子写。无 feature 门控：
+/// 资产上传/读取本身不需要 ML，CLIP 只是可选的语义增强。
+pub mod asset_store;
+
+/// 轻量向量运算（v0.11.7，Layer 1）
+///
+/// 无 feature 门控：多模态检索与 CLIP 编码器共用同一余弦实现，
+/// 避免非 ml 构建出现"带向量却恒为 0 分"的口径分裂。
+pub mod vector_math;
+
+/// CLIP 跨模态编码器（v0.11.7，Layer 1）
+///
+/// 模型**不进安装包**：按需下载到 `~/.loong-recall/models/openai--clip-vit-base-patch32`，
+/// 首次使用时懒加载；未下载/被禁用时自动回退到 caption 文本检索。
+#[cfg(feature = "ml")]
+pub mod clip_encoder;
+
 /// 原子文件写入工具（Layer 1 公共设施）
 ///
 /// v0.9.7 新增（GLOBAL_CODE_REVIEW_REPORT P3-3「原子写入逻辑重复 4 处」）：

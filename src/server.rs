@@ -1226,6 +1226,13 @@ async fn handle_recall_enhanced(
             let mem_num = i + 1;
             text.push_str(&format!("（记忆 #{mem_num} · RRF 融合度 {:.3}）\n", score));
             text.push_str(&format!("内容: {}\n", m.content));
+            // v0.11.7 多模态：把图片引用透出给 AI（caption 是中文可读通道）
+            if let Some(ref hash) = m.asset_hash {
+                text.push_str(&format!("图片资产: /v1/assets/{hash}\n"));
+                if let Some(ref caption) = m.caption {
+                    text.push_str(&format!("图片说明: {caption}\n"));
+                }
+            }
             if let Some(ref cat) = m.bagua_category {
                 text.push_str(&format!("分类: {} | ", cat));
             }
@@ -2396,6 +2403,13 @@ async fn handle_recall(
                         score
                     ));
                     text.push_str(&format!("内容: {}\n", m.content));
+                    // v0.11.7 多模态：把图片引用透出给 AI（caption 是中文可读通道）
+                    if let Some(ref hash) = m.asset_hash {
+                        text.push_str(&format!("图片资产: /v1/assets/{hash}\n"));
+                        if let Some(ref caption) = m.caption {
+                            text.push_str(&format!("图片说明: {caption}\n"));
+                        }
+                    }
                     if let Some(ref cat) = m.bagua_category {
                         text.push_str(&format!("分类: {} | ", cat));
                     }
@@ -2605,6 +2619,12 @@ async fn handle_batch_remember(
                 .get("daoti_preview_version")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            // v0.11.7：批量路径不收图片资产（多模态走 /v1/memories/remember）
+            asset_hash: None,
+            asset_mime: None,
+            asset_size: None,
+            asset_uri: None,
+            caption: None,
         };
         memories.push(input.into_memory());
     }
@@ -2752,6 +2772,12 @@ async fn handle_list_memories(
                 for m in &memories {
                     text.push_str(&format!("### {}\n", m.summary()));
                     text.push_str(&format!("ID: `{}`\n", m.id));
+                    if let Some(ref hash) = m.asset_hash {
+                        text.push_str(&format!("图片资产: /v1/assets/{hash}\n"));
+                        if let Some(ref caption) = m.caption {
+                            text.push_str(&format!("图片说明: {caption}\n"));
+                        }
+                    }
                     let expired_tag = if m.is_expired() { " | 已过期" } else { "" };
                     text.push_str(&format!(
                         "类型: {} | 重要性: {}/10 | 创建: {}{}\n",
@@ -2921,6 +2947,12 @@ async fn handle_remember(
         daoti_preview_gua: preview_gua,
         daoti_preview_bagua: preview_bagua,
         daoti_preview_version: preview_version,
+        // v0.11.7：MCP remember 不收图片资产（多模态走 REST）
+        asset_hash: None,
+        asset_mime: None,
+        asset_size: None,
+        asset_uri: None,
+        caption: None,
     };
     let memory = input.into_memory();
 
@@ -4773,6 +4805,44 @@ pub fn load_rerank_from_wizard_json() -> bool {
 /// - `true`：下载任务正在运行中
 static EMBEDDER_DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
+// ==================== 视觉模型（CLIP）管理 API（v0.11.7） ====================
+
+/// CLIP 下载任务状态（与嵌入模型下载相互独立，可并行）。
+static CLIP_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// CLIP 模型 ID（与 `clip_encoder::CLIP_MODEL_ID` 同值；此处保留字面量，
+/// 使非 ml 构建也能展示/删除模型目录而不依赖被门控的模块）。
+const CLIP_MODEL_ID_STR: &str = "laion/CLIP-ViT-B-32-laion2B-s34B-b79K";
+/// CLIP 本地目录名（`/` → `--`）。
+const CLIP_MODEL_DIR_NAME_STR: &str = "laion--CLIP-ViT-B-32-laion2B-s34B-b79K";
+
+/// 视觉模型目录（非 ml 构建也能计算，供下载/删除/状态共用）。
+fn clip_model_dir_path() -> PathBuf {
+    #[cfg(feature = "ml")]
+    {
+        crate::clip_encoder::model_dir()
+    }
+    #[cfg(not(feature = "ml"))]
+    {
+        crate::engine::model_resolver::default_models_dir().join(CLIP_MODEL_DIR_NAME_STR)
+    }
+}
+
+/// 视觉模型文件是否完整（权重大小 ±2% + 分词器存在）。
+///
+/// 与 `clip_encoder::files_ready_in` 同一判据；放在这里使非 ml 构建的
+/// 状态/下载接口也能复用，且下载入口可先判"已完成"再决定是否发起任务。
+fn clip_model_ready(dir: &std::path::Path) -> bool {
+    const EXPECTED: u64 = 605_157_884;
+    let tolerance = EXPECTED / 50;
+    let Ok(meta) = std::fs::metadata(dir.join("model.safetensors")) else {
+        return false;
+    };
+    meta.len() + tolerance >= EXPECTED
+        && meta.len() <= EXPECTED + tolerance
+        && dir.join("tokenizer.json").is_file()
+}
+
 /// 可用的嵌入模型白名单
 ///
 /// v0.9.7 修复（GLOBAL_CODE_REVIEW_REPORT P3 质量「模型 ID 常量重复」）：
@@ -5251,6 +5321,243 @@ async fn embedder_test_handler(
     )
 }
 
+/// GET /api/clip/status — 视觉模型状态（下载/加载/禁用/占用）。
+async fn clip_status_handler() -> (StatusCode, Json<serde_json::Value>) {
+    let downloading = CLIP_DOWNLOADING.load(Ordering::SeqCst);
+    #[cfg(feature = "ml")]
+    {
+        let mut value = serde_json::to_value(crate::clip_encoder::status())
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("downloading".to_string(), serde_json::json!(downloading));
+        }
+        (StatusCode::OK, Json(value))
+    }
+    #[cfg(not(feature = "ml"))]
+    {
+        let dir = clip_model_dir_path();
+        let downloaded = clip_model_ready(&dir);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "state": if downloaded { "ready" } else { "not_downloaded" },
+                "model_id": CLIP_MODEL_ID_STR,
+                "model_dir": dir.to_string_lossy(),
+                "downloaded": downloaded,
+                "loaded": false,
+                "disabled": false,
+                "downloading": downloading,
+                "disk_bytes": 0,
+                "expected_disk_bytes": 607_500_000u64,
+                "ram_estimate_mb": 1024,
+                "message": "当前构建未启用 ML（--features ml），视觉模型不可加载"
+            })),
+        )
+    }
+}
+
+/// POST /api/clip/download — 后台下载视觉模型（约 577 MB）。
+async fn clip_download_handler(
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mirror_str = body
+        .get("mirror")
+        .and_then(|v| v.as_str())
+        .unwrap_or("hf-mirror")
+        .to_lowercase();
+    let mirror = match mirror_str.as_str() {
+        "modelscope" => crate::engine::model_downloader::MirrorSource::ModelScope,
+        "auto" => crate::engine::model_downloader::MirrorSource::Auto,
+        _ => crate::engine::model_downloader::MirrorSource::HfMirror,
+    };
+
+    // 已完整下载时直接返回：否则断点续传会对"已等于远端大小"的文件发
+    // `Range: bytes=<total>-`，服务端 416 后删除文件，等于把好模型删掉重下。
+    if clip_model_ready(&clip_model_dir_path()) {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "message": "视觉模型已下载，无需重复下载",
+                "model_id": CLIP_MODEL_ID_STR
+            })),
+        );
+    }
+
+    if CLIP_DOWNLOADING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "message": "视觉模型已在下载中，请稍后刷新状态"
+            })),
+        );
+    }
+
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use crate::engine::model_downloader::{
+                build_download_url, ConsoleProgress, ModelDownloader,
+            };
+            let dir = clip_model_dir_path();
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                eprintln!("[LRC·视觉] 创建模型目录失败 {}: {}", dir.display(), e);
+                return;
+            }
+            let downloader = ModelDownloader::with_defaults();
+            let progress = ConsoleProgress::new();
+            // 只需分词器与权重：模型结构由 `ClipConfig::vit_base_patch32()` 固定，
+            // 不依赖 HF 的 config.json（少一个下载失败点）。
+            for file in ["tokenizer.json", "model.safetensors"] {
+                let url = build_download_url(CLIP_MODEL_ID_STR, file, mirror);
+                let dest = dir.join(file);
+                eprintln!("[LRC·视觉] 下载 {}: {}", file, url);
+                if let Err(e) = downloader.download_with_retry(&url, &dest, &progress) {
+                    eprintln!("[LRC·视觉] 下载 {} 失败: {}", file, e);
+                    return;
+                }
+            }
+            eprintln!("[LRC·视觉] 视觉模型下载完成: {}", dir.display());
+            #[cfg(feature = "ml")]
+            crate::clip_encoder::reset_error();
+        }));
+        CLIP_DOWNLOADING.store(false, Ordering::SeqCst);
+        if let Err(payload) = result {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知 panic 载荷".to_string());
+            eprintln!("[LRC·视觉] 下载线程 panic: {}", msg);
+        }
+    });
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "success": true,
+            "message": "视觉模型下载任务已启动（约 577 MB），请通过状态接口查看进度",
+            "model_id": CLIP_MODEL_ID_STR
+        })),
+    )
+}
+
+/// POST /api/clip/delete — 删除本地视觉模型文件（释放磁盘）。
+async fn clip_delete_handler() -> (StatusCode, Json<serde_json::Value>) {
+    if CLIP_DOWNLOADING.load(Ordering::SeqCst) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "success": false,
+                "message": "下载进行中，不能删除模型"
+            })),
+        );
+    }
+    let dir = clip_model_dir_path();
+    // 防御：只允许删除名字确为 CLIP 模型目录的路径，避免 env 误配指向 models 根。
+    if dir.file_name().and_then(|s| s.to_str()) != Some(CLIP_MODEL_DIR_NAME_STR) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "success": false,
+                "message": "模型目录名不符合预期，已拒绝删除"
+            })),
+        );
+    }
+    #[cfg(feature = "ml")]
+    {
+        crate::clip_encoder::unload();
+        crate::clip_encoder::reset_error();
+    }
+    let exists = dir.exists();
+    if !exists {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "message": "视觉模型不存在，无需删除"
+            })),
+        );
+    }
+    // 删除是同步文件 I/O：移出 tokio worker，避免大目录/慢磁盘阻塞请求。
+    let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir)).await;
+    match removed {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": true,
+                "message": "视觉模型已删除"
+            })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "success": false,
+                "message": format!("删除失败: {e}")
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "success": false,
+                "message": format!("删除任务异常终止: {e}")
+            })),
+        ),
+    }
+}
+
+/// POST /api/clip/toggle — 启用/禁用视觉模型（禁用会立即卸载释放内存）。
+async fn clip_toggle_handler(
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let disabled = match body.get("disabled").and_then(|v| v.as_bool()) {
+        Some(v) => v,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": "缺少 disabled 布尔字段"
+                })),
+            )
+        }
+    };
+    #[cfg(feature = "ml")]
+    {
+        match crate::clip_encoder::set_disabled(disabled) {
+            Ok(()) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "success": true,
+                    "disabled": disabled,
+                    "message": if disabled { "视觉模型已禁用" } else { "视觉模型已启用，下次使用时加载" }
+                })),
+            ),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "message": e
+                })),
+            ),
+        }
+    }
+    #[cfg(not(feature = "ml"))]
+    {
+        let _ = disabled;
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "success": false,
+                "message": "当前构建未启用 ML（--features ml）"
+            })),
+        )
+    }
+}
+
 /// GET /api/tools/detect — 浏览器开发模式的快捷方式候选兼容接口。
 ///
 /// 桌面端正式检测统一走 Tauri `discover_all_agents`。浏览器模式不再维护第二套
@@ -5575,6 +5882,11 @@ pub fn build_mcp_router(state: Arc<AppState>) -> Router {
         .route("/api/embedder/download", post(embedder_download_handler))
         .route("/api/embedder/apply", post(embedder_apply_handler))
         .route("/api/embedder/test", post(embedder_test_handler))
+        // v0.11.7：视觉模型（CLIP）管理 —— 按需下载、可禁用、可删除
+        .route("/api/clip/status", get(clip_status_handler))
+        .route("/api/clip/download", post(clip_download_handler))
+        .route("/api/clip/delete", post(clip_delete_handler))
+        .route("/api/clip/toggle", post(clip_toggle_handler))
         // v0.6.0+：IDE / Agent 工具检测
         .route("/api/tools/detect", get(tools_detect_handler))
         .route_layer(middleware::from_fn(local_api_auth));

@@ -42,6 +42,7 @@
 //! ============================================================
 
 use crate::lock_ext::{LockExt, MutexExt};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine::audit_trail::{AuditEventType, AuditTrail};
@@ -72,6 +73,22 @@ use crate::memory_types::{
     DecayConfig, EntityKind, EventEntity, Importance, Memory, MemoryType, PrivacyLevel,
 };
 use crate::persistence::{AssocFrequency, Persistence, PersistenceError};
+
+/// 多模态检索命中项（v0.11.7）。
+///
+/// 字段刻意分开保留 `text_score` / `clip_score`：用户需要知道"为什么这张图
+/// 被排前面"——是说明文字命中（可复核），还是跨模态相似（模型判断）。
+#[derive(Debug, Clone)]
+pub struct MultimodalHit {
+    /// 命中的图片记忆（含 `asset_hash` / `caption`）
+    pub memory: Memory,
+    /// CLIP 余弦（模型未加载或该条无向量时为 `None`）
+    pub clip_score: Option<f32>,
+    /// BM25 文本分（已按候选内最大值归一化到 0~1）
+    pub text_score: f32,
+    /// 融合后的最终分（0~1 量级，仅用于候选内排序）
+    pub final_score: f32,
+}
 
 /// 记忆写入性能剖析输出
 ///
@@ -5388,6 +5405,20 @@ impl<P: Persistence> MemoryStore<P> {
             analyzed_similar
         };
 
+        // v0.11.7 多模态：**不同图片不得因正文相似而合并**。
+        //
+        // 图片记忆的正文/说明可能完全相同（如两张不同的"西湖日落"），
+        // 但资产哈希不同。若按既有相似合并规则并成一条，后一张图会
+        // 失去唯一引用（磁盘还在、记忆里没了），用户完全无法察觉。
+        // 只有**同一张图重复写入**（哈希相同）才允许走合并去重。
+        let similar = similar.filter(
+            |existing| match (&memory.asset_hash, &existing.asset_hash) {
+                (Some(incoming), Some(existing_hash)) => incoming == existing_hash,
+                (None, None) => true,
+                _ => false,
+            },
+        );
+
         let result = if let Some(existing) = similar.as_ref() {
             // 构建合并后的记忆
             let mut merged = existing.clone();
@@ -7915,6 +7946,220 @@ impl<P: Persistence> MemoryStore<P> {
         self.mark_cache_dirty_preserving_index();
 
         Ok(found)
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // v0.11.7 多模态：文本 → 图片混合检索（BM25 + CLIP 余弦）
+    // ════════════════════════════════════════════════════════════════
+
+    /// 多模态检索候选：只包含**图片记忆**（`asset_hash` 非空）。
+    ///
+    /// 返回 `(id, asset_hash, content, caption, clip_vector)` 的只读快照，
+    /// 供 API 层在锁外做 CLIP 文本编码与排序（避免长时间持锁）。
+    pub fn multimodal_candidates(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Vec<Memory>, PersistenceError> {
+        let all = self.load_cached()?;
+        Ok(all
+            .iter()
+            .map(|m| m.as_ref())
+            .filter(|m| m.is_image())
+            .filter(|m| match project {
+                Some(p) => m.project.as_deref() == Some(p),
+                None => true,
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// 文本 → 图片混合检索。
+    ///
+    /// ## 评分
+    /// - `text_score`：对 `content + caption` 做 BM25（与主检索同一 IDF 公式），
+    ///   再按候选内最大值归一化；
+    /// - `clip_score`：查询文本向量与图片向量的余弦（CLIP 未加载时为 `None`），
+    ///   按候选内最大值归一化；
+    /// - `final = text_weight * text_norm + clip_weight * clip_norm`。
+    ///
+    /// **为什么必须保留文本分**：CLIP ViT-B/32 的文本塔以英文为主，
+    /// 中文查询的跨模态分数不可靠；caption 是确定性的中文通道。
+    pub fn multimodal_search(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        top_k: usize,
+        project: Option<&str>,
+        text_weight: f32,
+        clip_weight: f32,
+    ) -> Result<Vec<MultimodalHit>, PersistenceError> {
+        let candidates = self.multimodal_candidates(project)?;
+        if candidates.is_empty() || top_k == 0 {
+            return Ok(Vec::new());
+        }
+
+        // ── BM25（仅候选集）──
+        let query_tokens: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            tokenize_query(query)
+                .into_iter()
+                .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+                .collect()
+        };
+        let docs: Vec<(String, Vec<String>)> = candidates
+            .iter()
+            .map(|m| {
+                let text = match m.caption.as_deref() {
+                    Some(caption) if !caption.trim().is_empty() => {
+                        format!("{} {}", m.content, caption)
+                    }
+                    _ => m.content.clone(),
+                };
+                (text.clone(), tokenize_query(&text))
+            })
+            .collect();
+        let n_docs = docs.len() as f32;
+        let avgdl = docs
+            .iter()
+            .map(|(_, tokens)| tokens.len() as f32)
+            .sum::<f32>()
+            / n_docs.max(1.0);
+
+        let mut idf: HashMap<&str, f32> = HashMap::new();
+        for token in &query_tokens {
+            let df = docs
+                .iter()
+                .filter(|(_, tokens)| tokens.iter().any(|t| t == token))
+                .count();
+            idf.insert(token.as_str(), bm25_idf(n_docs, df));
+        }
+
+        let mut text_scores: Vec<f32> = Vec::with_capacity(docs.len());
+        for (_, tokens) in &docs {
+            let doc_len = tokens.len() as f32;
+            let mut score = 0.0f32;
+            for token in &query_tokens {
+                let tf = tokens.iter().filter(|t| *t == token).count() as f32;
+                if tf == 0.0 {
+                    continue;
+                }
+                let idf_val = idf.get(token.as_str()).copied().unwrap_or(0.0);
+                score += idf_val * tf * (BM25_K1 + 1.0)
+                    / (tf + BM25_K1 * (1.0 - BM25_B + BM25_B * doc_len / avgdl.max(1.0)));
+            }
+            text_scores.push(score);
+        }
+        let max_text = text_scores.iter().cloned().fold(0.0f32, f32::max);
+
+        // ── CLIP 余弦（仅图片向量齐全时）──
+        let clip_scores: Vec<Option<f32>> = match query_vec {
+            Some(qv) => candidates
+                .iter()
+                .map(|m| {
+                    m.clip_vector
+                        .as_deref()
+                        .map(|v| crate::vector_math::cosine(qv, v))
+                })
+                .collect(),
+            None => vec![None; candidates.len()],
+        };
+        let max_clip = clip_scores.iter().flatten().cloned().fold(0.0f32, f32::max);
+
+        let text_w = text_weight.clamp(0.0, 1.0);
+        let clip_w = clip_weight.clamp(0.0, 1.0);
+        let mut hits: Vec<MultimodalHit> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(i, memory)| {
+                let text_score = if max_text > 0.0 {
+                    text_scores[i] / max_text
+                } else {
+                    0.0
+                };
+                let clip_score = clip_scores[i];
+                let clip_norm = clip_score.map(|s| {
+                    if max_clip > 0.0 {
+                        s.max(0.0) / max_clip
+                    } else {
+                        0.0
+                    }
+                });
+                let final_score = match clip_norm {
+                    Some(c) => text_w * text_score + clip_w * c,
+                    // 无向量候选必须走**同一权重口径**：否则未补算的图片
+                    // 等价于 text_w=1，会系统性压过已补算的图片，
+                    // 导致"补算前后同一张图排序翻转"。
+                    None => text_w * text_score,
+                };
+                MultimodalHit {
+                    memory,
+                    clip_score,
+                    text_score,
+                    final_score,
+                }
+            })
+            .collect();
+        // 0 分候选不返回：否则「完全无关的查询」会列出全部图片，
+        // 让用户误以为检索命中了。
+        hits.retain(|hit| hit.final_score > 1e-6);
+        hits.sort_by(|a, b| {
+            b.final_score
+                .partial_cmp(&a.final_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(top_k);
+        Ok(hits)
+    }
+
+    /// 列出缺少 CLIP 向量的图片记忆（供下载模型后补算）。
+    pub fn image_memories_without_clip(&self) -> Result<Vec<(String, String)>, PersistenceError> {
+        let all = self.load_cached()?;
+        Ok(all
+            .iter()
+            .map(|m| m.as_ref())
+            .filter(|m| m.is_image() && m.clip_vector.is_none())
+            .filter_map(|m| {
+                m.asset_hash
+                    .as_ref()
+                    .map(|hash| (m.id.clone(), hash.clone()))
+            })
+            .collect())
+    }
+
+    /// 批量写入 CLIP 向量（一次全量落盘，避免逐条重写整库）。
+    ///
+    /// 只改 `clip_vector`，不动正文/版本号；返回实际更新条数。
+    pub fn backfill_clip_vectors(
+        &self,
+        updates: &[(String, Vec<f32>)],
+    ) -> Result<usize, PersistenceError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let by_id: HashMap<&str, &Vec<f32>> = updates
+            .iter()
+            .map(|(id, vector)| (id.as_str(), vector))
+            .collect();
+        let all = self.load_cached()?;
+        // 只回写**真正变更**的条目：
+        // `update_memories` 在 Postgres 上默认实现是逐条 upsert，传全库会让
+        // 大库的补算长时间占住写锁；JSON 后端虽仍是整文件重写，但至少不再
+        // 深拷贝全库。
+        let mut changed_memories: Vec<Memory> = Vec::with_capacity(updates.len());
+        for memory in all.iter() {
+            if let Some(vector) = by_id.get(memory.id.as_str()) {
+                let mut m = memory.as_ref().clone();
+                m.clip_vector = Some((*vector).clone());
+                changed_memories.push(m);
+            }
+        }
+        if changed_memories.is_empty() {
+            return Ok(0);
+        }
+        let changed = changed_memories.len();
+        self.persistence.update_memories(&changed_memories)?;
+        self.mark_cache_dirty_preserving_index();
+        Ok(changed)
     }
 
     /// 列出记忆（支持分页、过滤、排序）

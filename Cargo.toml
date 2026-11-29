@@ -41,7 +41,9 @@ repository = "https://github.com/zhibaiYingChuan/LRC"
 default = ["server"]
 # 启用 candle + CodeBERT 真实语义编码（体积大 ~200MB）
 # 仅在需要 Smart Match（离线语义搜索）时启用
-ml = ["candle-core", "candle-nn", "candle-transformers", "tokenizers", "hf-hub", "ureq"]
+# v0.11.7：多模态 CLIP 需要图片解码（PNG/JPEG/GIF/WEBP）。
+# `image` 只在 ml feature 下引入，默认构建不增加体积。
+ml = ["candle-core", "candle-nn", "candle-transformers", "tokenizers", "hf-hub", "ureq", "image"]
 # 可选 GPU 加速：在 ml 基础上启用 candle 的 CUDA 后端。
 # 需要本机安装 CUDA Toolkit（nvcc）。**默认不启用**——普通用户零负担，
 # 只有想用 GPU 的用户显式 `--features server,ml,cuda` 构建。
@@ -96,6 +98,8 @@ candle-transformers = { version = "0.10", optional = true }
 tokenizers = { version = "0.20", optional = true }
 hf-hub = { version = "0.4", optional = true }
 ureq = { version = "2", optional = true }
+# v0.11.7：CLIP 图片预处理（解码 + resize）。只启用四种受支持格式。
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 # MCP HTTP 服务依赖（optional，server feature 启用）
 # v0.7.1 P2-4：axum 0.7 → 0.8 升级，tower-http 0.5 → 0.6

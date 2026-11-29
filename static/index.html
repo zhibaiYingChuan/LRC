@@ -607,6 +607,11 @@
         <input type="text" class="input" id="memory-search-input"
           placeholder="搜索记忆内容、标签或关键词..." data-input-action="debouncedMemorySearch" data-input-event="input" maxlength="200" aria-label="搜索记忆内容、标签或关键词">
       </div>
+      <!-- v0.11.7 多模态：勾选后改为「文本搜图」；未下载视觉模型时自动回退说明文字检索 -->
+      <label class="text-sm" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer;color:var(--lrc-墨韵-600);">
+        <input type="checkbox" id="memory-search-multimodal">
+        图片语义检索（只搜图片记忆；视觉模型未下载时按说明文字匹配）
+      </label>
 
       <!-- 搜索布局：左侧筛选 + 右侧卡片流 -->
       <div class="memory-search-layout">
@@ -1967,6 +1972,21 @@
           <button class="btn btn-outline btn-sm" id="maint-version-refresh" type="button">重新检查</button>
         </div>
       </div>
+
+      <!-- 7. 视觉模型（v0.11.7 多模态） -->
+      <div class="card">
+        <div class="card-title"><img src="/assets/icons/icon-memory.svg" alt="" width="18" height="18"> 视觉模型（CLIP，可选）</div>
+        <p class="text-sm text-dim mb-4">安装包不含权重。下载约 577 MB，加载后常驻约 1 GB 内存；未下载或被禁用时，图片检索自动回退到说明文字（BM25），不会报错。</p>
+        <div id="maint-clip" class="text-sm" style="color:var(--lrc-墨韵-600);">正在读取视觉模型状态…</div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;">
+          <button class="btn btn-outline btn-sm" id="maint-clip-refresh" type="button">刷新</button>
+          <button class="btn btn-outline btn-sm" id="maint-clip-download" type="button">下载模型</button>
+          <button class="btn btn-outline btn-sm" id="maint-clip-toggle" type="button">禁用</button>
+          <button class="btn btn-outline btn-sm" id="maint-clip-backfill" type="button">补算图片向量</button>
+          <button class="btn btn-outline btn-sm" id="maint-clip-delete" type="button" style="color:var(--lrc-朱砂-500,#b23a2f);border-color:var(--lrc-朱砂-500,#b23a2f);">删除模型</button>
+        </div>
+        <div id="maint-clip-result" class="text-sm" style="margin-top:8px;color:var(--lrc-墨韵-500);"></div>
+      </div>
     </div>
   </section>
 
@@ -2757,6 +2777,20 @@
         <label for="quick-add-entities">涉及实体（可选，逗号分隔）</label>
         <input type="text" id="quick-add-entities" class="input" placeholder="如：小美, 海底捞, 周五晚上">
         <div style="font-size:12px;opacity:.7;margin-top:4px;">记录人/地点/时间/事物：不同经历里出现的同一个对象（如「爸爸」）会因此建立关联。</div>
+      </div>
+      <!-- v0.11.7 多模态：图片可选；不上传原图路径，只上传字节，由服务端内容寻址存储 -->
+      <div class="form-group">
+        <label for="quick-add-image">图片（可选，PNG/JPEG/GIF/WEBP，≤10MB）</label>
+        <input type="file" id="quick-add-image" class="input" accept="image/png,image/jpeg,image/gif,image/webp">
+        <div id="quick-add-image-preview" style="display:none;margin-top:8px;align-items:center;gap:10px;">
+          <img id="quick-add-image-thumb" alt="图片预览" style="max-width:120px;max-height:120px;border-radius:8px;border:1px solid var(--lrc-墨韵-200);">
+          <button class="btn btn-outline btn-sm" type="button" data-action="clearQuickAddImage">移除图片</button>
+        </div>
+      </div>
+      <div class="form-group">
+        <label for="quick-add-caption">图片说明（可选，中文检索主要靠它）</label>
+        <input type="text" id="quick-add-caption" class="input" placeholder="如：西湖日落、家里的橘猫">
+        <div style="font-size:12px;opacity:.7;margin-top:4px;">视觉模型对中文查询不稳定；填一句说明，搜「西湖」也能找到这张图。</div>
       </div>
       <div id="quick-add-error" style="display:none;color:var(--lrc-朱砂-400,#c04851);font-size:12px;margin-bottom:8px;"></div>
     </div>

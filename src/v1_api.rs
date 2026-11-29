@@ -18,6 +18,10 @@
 //!   POST /v1/feedback              — 用户反馈回路（标记检索/合成质量，恢复隔离记忆）
 //!   GET  /v1/audit-trail            — 审计追踪（查询系统自主行为日志，质疑五）
 //!   GET  /v1/code/search            — 代码库搜索（查询参数: query, top_k, keywords）
+//!   POST /v1/assets                 — 上传图片资产（内容寻址，仅本地可信域）
+//!   GET  /v1/assets/{hash}          — 按哈希读取图片（仅本地可信域）
+//!   POST /v1/multimodal/search      — 文本 → 图片混合检索（BM25 + CLIP）
+//!   POST /v1/multimodal/backfill    — 为已有图片记忆补算 CLIP 向量
 
 use crate::engine::audit_trail::{AuditEvent, AuditEventType, AuditQuery};
 use crate::lock_ext::LockExt;
@@ -39,12 +43,13 @@ use crate::persistence::Persistence;
 use crate::server::{safe_code_search, safe_recent_code_search, IndexedCodebase, SearchError};
 use crate::{LlmApiConfig, RecallResult};
 use axum::{
-    extract::{DefaultBodyLimit, Query},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Path as AxumPath, Query},
+    http::{header, StatusCode},
     response::Json,
     routing::{delete, get, post},
     Router,
 };
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -647,6 +652,18 @@ pub struct EnrichedMemory {
     pub event_id: Option<String>,
     /// 事件实体（人/地/时/物）—— "实体关联"的载体
     pub entities: Vec<EventEntity>,
+    /// v0.11.7 多模态：`Some("image")` 表示该条携带图片
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    /// 图片内容哈希（前端拼 `/v1/assets/{hash}` 取图）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_hash: Option<String>,
+    /// 图片 MIME
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_mime: Option<String>,
+    /// 图片说明（中文检索通道）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
     /// ★v0.9.8：**为什么这条会出现在结果里**（记录层可复核理由）。
     ///
     /// 与 `score` 的区别：`score` 是"有多像"（相似度，BGE 给得出），
@@ -2178,6 +2195,25 @@ pub struct MemoryRememberRequest {
     /// 现统一为毫秒（与 AML `messages[].timestamp` 的原生单位一致）。
     #[serde(default)]
     pub source_timestamp_ms: Option<i64>,
+    /// v0.11.7 多模态：先经 `POST /v1/assets` 上传得到的资产哈希。
+    ///
+    /// **只接受哈希，不接受 URL/路径**：路径会带来任意文件读取，
+    /// URL 会带来 SSRF；内容寻址哈希天然把可写范围限定在资产目录内。
+    #[serde(default)]
+    pub asset_hash: Option<String>,
+    /// v0.11.7 多模态：图片说明（可选）。中文检索走 caption 的 BM25 通道。
+    #[serde(default)]
+    pub caption: Option<String>,
+    /// v0.11.7：资产文件缺失时是否仍写入（仅供备份恢复使用）。
+    ///
+    /// 备份不包含图片二进制（资产在 `~/.loong-recall/assets`，不在数据目录内），
+    /// 跨机器恢复时若严格校验 `asset_hash` 会**整条拒绝**，连文字/说明都丢。
+    /// 该标志为 true 时降级为"无图但保留说明文字"的文本记忆，并在响应里
+    /// 返回 `asset_missing=true`，让调用方知道发生了什么。
+    ///
+    /// **普通写入不得开启**：否则客户端拼错哈希会被静默降级。
+    #[serde(default)]
+    pub allow_missing_asset: bool,
 }
 
 /// /v1/memories/forget 请求体
@@ -2662,6 +2698,398 @@ fn absorb_error_response(
 /// **413 Payload Too Large**（不会触达业务逻辑，也就不会占用存储锁）。
 pub const V1_MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// 图片资产上传端点的请求体上限（v0.11.7）。
+///
+/// 10 MiB 原图经 base64 膨胀约 4/3 ≈ 13.3 MiB，再留 JSON 字段开销，
+/// 取 14 MiB。**只作用于 `/v1/assets` 子路由**，其余端点仍受
+/// [`V1_MAX_REQUEST_BODY_BYTES`]（2 MiB）约束——不放宽全局上限，
+/// 避免一个超大 JSON 拖垮所有 handler。
+pub const ASSET_MAX_BODY_BYTES: usize = 14 * 1024 * 1024;
+
+/// `POST /v1/assets` 请求体
+#[derive(Debug, Deserialize)]
+struct AssetUploadRequest {
+    /// 图片的 base64（允许带 `data:image/...;base64,` 前缀）
+    data_base64: String,
+    /// 可选说明（当前只回显，真正落库走 remember 的 caption）
+    #[serde(default)]
+    #[allow(dead_code)]
+    caption: Option<String>,
+}
+
+/// `POST /v1/multimodal/search` 请求体
+#[derive(Debug, Deserialize)]
+struct MultimodalSearchRequest {
+    query: String,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    project: Option<String>,
+    /// 文本权重（默认 0.4）
+    #[serde(default)]
+    text_weight: Option<f32>,
+    /// CLIP 权重（默认 0.6）
+    #[serde(default)]
+    clip_weight: Option<f32>,
+}
+
+/// `POST /v1/multimodal/backfill` 请求体
+#[derive(Debug, Deserialize)]
+struct MultimodalBackfillRequest {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// 多租户域的统一拒绝响应（图片资产/多模态检索仅限本地可信域）。
+fn multimodal_admin_only() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": "admin_only",
+            "message": "图片资产与多模态检索仅限本地可信域"
+        })),
+    )
+}
+
+/// `POST /v1/assets` — 上传图片，返回内容寻址哈希。
+async fn asset_upload_handler(
+    Json(body): Json<AssetUploadRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    // 允许前端直接传 data URL：剥掉 `data:...;base64,` 前缀。
+    let raw = body.data_base64.trim();
+    let encoded = match raw.split_once(',') {
+        Some((prefix, rest)) if prefix.starts_with("data:") => rest,
+        _ => raw,
+    };
+    if encoded.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_input",
+                "message": "data_base64 不能为空"
+            })),
+        ));
+    }
+    // 先按 base64 长度做一次廉价上限检查，避免解码出超大内存块。
+    let max_encoded = crate::asset_store::MAX_ASSET_BYTES / 3 * 4 + 1024;
+    if encoded.len() > max_encoded {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": "asset_too_large",
+                "message": format!("图片超过 {} 字节上限", crate::asset_store::MAX_ASSET_BYTES)
+            })),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "invalid_base64",
+                    "message": format!("base64 解码失败: {e}")
+                })),
+            )
+        })?;
+
+    let stored = tokio::task::spawn_blocking(move || crate::asset_store::save_image(&bytes))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "asset_failed",
+                    "message": format!("资产保存任务异常终止: {e}")
+                })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "asset_rejected",
+                    "message": e
+                })),
+            )
+        })?;
+
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "success": true,
+            "asset_hash": stored.hash,
+            "mime": stored.mime,
+            "size": stored.size,
+            "uri": stored.uri,
+        })),
+    ))
+}
+
+/// `GET /v1/assets/{hash}` — 按内容哈希读取图片。
+async fn asset_get_handler(
+    AxumPath(hash): AxumPath<String>,
+) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>), (StatusCode, Json<serde_json::Value>)> {
+    let (bytes, mime) = tokio::task::spawn_blocking(move || crate::asset_store::read_asset(&hash))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "asset_read_failed",
+                    "message": format!("资产读取任务异常终止: {e}")
+                })),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": "asset_not_found",
+                    "message": e
+                })),
+            )
+        })?;
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        mime.parse()
+            .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream")),
+    );
+    // 内容是用户私有图片：用 `private`，避免中间代理缓存。
+    // 内容寻址 ⇒ 同一哈希内容永不改变，仍可长期缓存。
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    // 内容寻址 ⇒ 响应可加不可变缓存；同时限制浏览器嗅探。
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    Ok((StatusCode::OK, headers, bytes))
+}
+
+/// `POST /v1/multimodal/search` — 文本 → 图片混合检索。
+async fn multimodal_search_handler(
+    store: SharedStore,
+    trust_mode: crate::privacy::TrustMode,
+    Json(body): Json<MultimodalSearchRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+        return Err(multimodal_admin_only());
+    }
+    let query = body.query.trim().to_string();
+    if query.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_input",
+                "message": "query 不能为空"
+            })),
+        ));
+    }
+    let top_k = body.top_k.unwrap_or(10).clamp(1, 50);
+    let project = body
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let text_weight = body.text_weight.unwrap_or(0.4).clamp(0.0, 1.0);
+    let clip_weight = body.clip_weight.unwrap_or(0.6).clamp(0.0, 1.0);
+
+    let result = tokio::task::spawn_blocking(move || {
+        // CLIP 文本编码：模型未下载/被禁用/编码失败 ⇒ 自动降级为纯文本检索。
+        // **不把失败当错误**：多模态是增强能力，不能让主流程 500。
+        #[cfg(feature = "ml")]
+        let clip_vec = if crate::clip_encoder::is_available() {
+            match crate::clip_encoder::get_or_load() {
+                Ok(encoder) => match encoder.encode_text(&query) {
+                    Ok(vector) => Some(vector),
+                    Err(e) => {
+                        eprintln!("[v1/multimodal] CLIP 文本编码失败，回退文本检索: {e}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("[v1/multimodal] CLIP 加载失败，回退文本检索: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "ml"))]
+        let clip_vec: Option<Vec<f32>> = None;
+        let hits = store
+            .blocking_read()
+            .multimodal_search(
+                &query,
+                clip_vec.as_deref(),
+                top_k,
+                project.as_deref(),
+                text_weight,
+                clip_weight,
+            )
+            .map_err(|e| format!("多模态检索失败: {e}"))?;
+        // 只有"查询向量存在且至少一条命中真的带向量"才算走了 CLIP；
+        // 否则如实报告 text_fallback（避免 UI 显示 CLIP 但实际全靠文本）。
+        let clip_used = clip_vec.is_some() && hits.iter().any(|h| h.clip_score.is_some());
+        Ok::<_, String>((clip_used, hits))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "multimodal_failed",
+                "message": format!("检索任务异常终止: {e}")
+            })),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "multimodal_failed",
+                "message": e
+            })),
+        )
+    })?;
+
+    let (clip_used, hits) = result;
+    let items: Vec<serde_json::Value> = hits
+        .into_iter()
+        .map(|hit| {
+            let m = hit.memory;
+            serde_json::json!({
+                "id": m.id,
+                "content": m.content,
+                "memory_type": m.memory_type.as_str(),
+                "project": m.project,
+                "importance": m.importance.value(),
+                "created_at_ms": m.created_at.timestamp_millis(),
+                "caption": m.caption,
+                "asset_hash": m.asset_hash,
+                "asset_mime": m.asset_mime,
+                "asset_size": m.asset_size,
+                "clip_score": hit.clip_score,
+                "text_score": hit.text_score,
+                "final_score": hit.final_score,
+            })
+        })
+        .collect();
+    #[cfg(feature = "ml")]
+    let clip_state = crate::clip_encoder::status().state;
+    #[cfg(not(feature = "ml"))]
+    let clip_state = "unavailable";
+    Ok(Json(serde_json::json!({
+        "mode": if clip_used { "clip+text" } else { "text_fallback" },
+        "clip_state": clip_state,
+        "total": items.len(),
+        "items": items,
+    })))
+}
+
+/// 补算实现（ml 构建）：返回 `(候选数, 已更新, 失败数, 0)`。
+#[cfg(feature = "ml")]
+fn backfill_clip_impl(
+    store: SharedStore,
+    dry_run: bool,
+) -> Result<(usize, usize, usize, usize), String> {
+    if !crate::clip_encoder::is_available() {
+        return Err("视觉模型未下载或已被禁用，无法补算向量".to_string());
+    }
+    let encoder = crate::clip_encoder::get_or_load()?;
+    let candidates = store
+        .blocking_read()
+        .image_memories_without_clip()
+        .map_err(|e| format!("读取待补算记忆失败: {e}"))?;
+    if dry_run {
+        return Ok((candidates.len(), 0, 0, 0));
+    }
+    let mut updates: Vec<(String, Vec<f32>)> = Vec::new();
+    let mut failed = 0usize;
+    for (id, hash) in &candidates {
+        let path = match crate::asset_store::find_asset(hash) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("[v1/multimodal] 资产缺失 {hash}: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+        match encoder.encode_image(&path) {
+            Ok(vector) => updates.push((id.clone(), vector)),
+            Err(e) => {
+                eprintln!("[v1/multimodal] 图片编码失败 {hash}: {e}");
+                failed += 1;
+            }
+        }
+    }
+    let updated = store
+        .blocking_write()
+        .backfill_clip_vectors(&updates)
+        .map_err(|e| format!("写入 CLIP 向量失败: {e}"))?;
+    Ok((candidates.len(), updated, failed, 0))
+}
+
+/// 补算实现（非 ml 构建）：明确报错，不静默返回 0。
+#[cfg(not(feature = "ml"))]
+fn backfill_clip_impl(
+    _store: SharedStore,
+    _dry_run: bool,
+) -> Result<(usize, usize, usize, usize), String> {
+    Err("当前构建未启用 ML（`--features ml`），无法补算 CLIP 向量".to_string())
+}
+
+/// `POST /v1/multimodal/backfill` — 为缺少 CLIP 向量的图片记忆补算。
+async fn multimodal_backfill_handler(
+    store: SharedStore,
+    trust_mode: crate::privacy::TrustMode,
+    Json(body): Json<MultimodalBackfillRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+        return Err(multimodal_admin_only());
+    }
+    let dry_run = body.dry_run;
+    let result = tokio::task::spawn_blocking(move || backfill_clip_impl(store, dry_run))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "backfill_failed",
+                    "message": format!("补算任务异常终止: {e}")
+                })),
+            )
+        })?
+        .map_err(|e| {
+            let status = if e.contains("未下载") || e.contains("禁用") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "error": "backfill_failed",
+                    "message": e
+                })),
+            )
+        })?;
+
+    let (candidates, updated, failed, _) = result;
+    Ok(Json(serde_json::json!({
+        "dry_run": dry_run,
+        "candidates": candidates,
+        "updated": updated,
+        "failed": failed,
+    })))
+}
+
 /// 批量归档端点的公共参数：`(older_than_days, limit, dry_run)`。
 type ArchiveCommonParams = (Option<u64>, usize, bool);
 
@@ -2923,7 +3351,36 @@ pub fn build_v1_router_with_trust(
     // P0-1: 编码器创建一次，所有请求复用（避免每次请求都加载 ML 模型）
     let encode_encoder = std::sync::Arc::new(HybridLuoShuEncoder::default());
 
+    // v0.11.7 多模态：图片上传需要比全局 2 MiB 更大的请求体上限。
+    // 单独建子路由并**只在这里**放宽到 14 MiB；合并进主路由后仍受全局
+    // `.layer(DefaultBodyLimit::max(2 MiB))` 包裹，但内层会覆盖扩展值。
+    let asset_router = {
+        let upload_trust = trust_mode;
+        let get_trust = trust_mode;
+        Router::new()
+            .route(
+                "/assets",
+                post(move |json: Json<AssetUploadRequest>| async move {
+                    if upload_trust == crate::privacy::TrustMode::MultiTenant {
+                        return Err(multimodal_admin_only());
+                    }
+                    asset_upload_handler(json).await
+                }),
+            )
+            .route(
+                "/assets/{hash}",
+                get(move |path: AxumPath<String>| async move {
+                    if get_trust == crate::privacy::TrustMode::MultiTenant {
+                        return Err(multimodal_admin_only());
+                    }
+                    asset_get_handler(path).await
+                }),
+            )
+            .layer(DefaultBodyLimit::max(ASSET_MAX_BODY_BYTES))
+    };
+
     Router::new()
+        .merge(asset_router)
         // POST /v1/encode — 将文本编码为洛书 9 维向量
         .route("/encode", post({
             let encoder = encode_encoder.clone();
@@ -3106,6 +3563,12 @@ pub fn build_v1_router_with_trust(
                                     daoti_preview_gua: None,
                                     daoti_preview_bagua: None,
                                     daoti_preview_version: None,
+                                    // consolidate 端点不接收图片资产（多模态走 remember）
+                                    asset_hash: None,
+                                    asset_mime: None,
+                                    asset_size: None,
+                                    asset_uri: None,
+                                    caption: None,
                                 }
                                 .into_memory(),
                             );
@@ -3768,6 +4231,10 @@ pub fn build_v1_router_with_trust(
                                     created_at: m.created_at.to_rfc3339(),
                                     event_id: m.event_id.clone(),
                                     entities: m.entities.clone(),
+                                    modality: m.modality.clone(),
+                                    asset_hash: m.asset_hash.clone(),
+                                    asset_mime: m.asset_mime.clone(),
+                                    caption: m.caption.clone(),
                                     // 记录层理由（无则 None，前端据此留空，
                                     // 不用"弱理由"填充）
                                     why: reasons.get(&m.id).cloned(),
@@ -3968,6 +4435,10 @@ pub fn build_v1_router_with_trust(
                                             created_at: m.created_at.to_rfc3339(),
                                             event_id: m.event_id.clone(),
                                             entities: m.entities.clone(),
+                                            modality: m.modality.clone(),
+                                            asset_hash: m.asset_hash.clone(),
+                                            asset_mime: m.asset_mime.clone(),
+                                            caption: m.caption.clone(),
                                             why: Some("记录层关联补全（由已召回记忆必然关联）".to_string()),
                                         });
                                     }
@@ -6365,6 +6836,12 @@ pub fn build_v1_router_with_trust(
                                         "topological_depth": m.topological_depth,
                                         "event_id": m.event_id,
                                         "entities": m.entities,
+                                        // v0.11.7 多模态：列表只给元数据，不含 512 维向量
+                                        "modality": m.modality,
+                                        "asset_hash": m.asset_hash,
+                                        "asset_mime": m.asset_mime,
+                                        "asset_size": m.asset_size,
+                                        "caption": m.caption,
                                         // v0.11：显式标记过期，避免 include_expired 下列表无法区分死活。
                                         "expired": m.is_expired(),
                                     })
@@ -6476,6 +6953,12 @@ pub fn build_v1_router_with_trust(
                                         "daoti_preview_version": m.daoti_preview_version,
                                         "event_id": m.event_id,
                                         "entities": m.entities,
+                                        // v0.11.7 多模态：列表只给元数据，不含 512 维向量
+                                        "modality": m.modality,
+                                        "asset_hash": m.asset_hash,
+                                        "asset_mime": m.asset_mime,
+                                        "asset_size": m.asset_size,
+                                        "caption": m.caption,
                                         // v0.11：显式标记过期，避免 include_expired 下列表无法区分死活。
                                         "expired": m.is_expired(),
                                     })
@@ -7778,6 +8261,12 @@ pub fn build_v1_router_with_trust(
                                         "daoti_preview_version": m.daoti_preview_version,
                                         "event_id": m.event_id,
                                         "entities": m.entities,
+                                        // v0.11.7 多模态：列表只给元数据，不含 512 维向量
+                                        "modality": m.modality,
+                                        "asset_hash": m.asset_hash,
+                                        "asset_mime": m.asset_mime,
+                                        "asset_size": m.asset_size,
+                                        "caption": m.caption,
                                         // v0.11：显式标记过期，避免 include_expired 下列表无法区分死活。
                                         "expired": m.is_expired(),
                                     })
@@ -7851,6 +8340,24 @@ pub fn build_v1_router_with_trust(
                             })),
                         ));
                     }
+                    // v0.11.7 多模态：资产读写端点本身在多租户域已 403；
+                    // 这里必须同样拒绝"只带哈希写入"，否则可引用本机其他租户的图片。
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant
+                        && params
+                            .asset_hash
+                            .as_deref()
+                            .map(str::trim)
+                            .map(|s| !s.is_empty())
+                            .unwrap_or(false)
+                    {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "图片资产仅限本地可信域"
+                            })),
+                        ));
+                    }
                     // 解析重要性，限制 1-10
                     let importance = Importance::new(params.importance.unwrap_or(5));
 
@@ -7862,8 +8369,88 @@ pub fn build_v1_router_with_trust(
                     // 修复：移入 spawn_blocking 阻塞线程，用 blocking_lock 有界等待，
                     //   守卫自旋只占用阻塞线程池，不再饥饿 HTTP worker。
                     let blocking = tokio::task::spawn_blocking(move || {
+                        // v0.11.7 多模态：资产元数据**只信服务端**。
+                        // 客户端只给哈希；MIME/大小/路径全部从资产目录实测，
+                        // 避免"声明 image/png、实际是任意二进制"。
+                        let mut asset_missing = false;
+                        let asset_meta = match params
+                            .asset_hash
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(raw) => {
+                                let resolved = crate::asset_store::normalize_hash(raw)
+                                    .and_then(|hash| {
+                                        crate::asset_store::find_asset(&hash)
+                                            .map(|path| (hash, path))
+                                    });
+                                match resolved {
+                                    Ok((hash, path)) => {
+                                        let size =
+                                            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                        let ext = path
+                                            .extension()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("png");
+                                        let mime = match ext {
+                                            "png" => "image/png",
+                                            "jpg" | "jpeg" => "image/jpeg",
+                                            "gif" => "image/gif",
+                                            "webp" => "image/webp",
+                                            _ => "application/octet-stream",
+                                        };
+                                        let uri = format!("assets/{hash}.{ext}");
+                                        Some((hash, mime.to_string(), size, uri, path))
+                                    }
+                                    Err(_) if params.allow_missing_asset => {
+                                        // 备份恢复：资产二进制不在备份内 ⇒ 降级为无图文本记忆，
+                                        // 保留 content/caption，并在响应里显式告知。
+                                        asset_missing = true;
+                                        None
+                                    }
+                                    Err(_) => return Err("asset_not_found"),
+                                }
+                            }
+                            None => None,
+                        };
+
+                        // CLIP 图像向量：模型未下载/被禁用/编码失败都**不阻断写入**，
+                        // 只把 clip_vector 留空，之后可走 /v1/multimodal/backfill 补算。
+                        #[cfg(feature = "ml")]
+                        let clip_vector = asset_meta.as_ref().and_then(|(_, _, _, _, path)| {
+                            if !crate::clip_encoder::is_available() {
+                                return None;
+                            }
+                            match crate::clip_encoder::get_or_load() {
+                                Ok(encoder) => match encoder.encode_image(path) {
+                                    Ok(vector) => Some(vector),
+                                    Err(e) => {
+                                        eprintln!("[v1/remember] CLIP 图片编码失败，跳过向量: {e}");
+                                        None
+                                    }
+                                },
+                                Err(e) => {
+                                    eprintln!("[v1/remember] CLIP 加载失败，跳过向量: {e}");
+                                    None
+                                }
+                            }
+                        });
+                        #[cfg(not(feature = "ml"))]
+                        let clip_vector: Option<Vec<f32>> = None;
+
+                        let (asset_hash, asset_mime, asset_size, asset_uri) = match asset_meta {
+                            Some((hash, mime, size, uri, _)) => {
+                                (Some(hash), Some(mime), Some(size), Some(uri))
+                            }
+                            None => (None, None, None, None),
+                        };
+                        let caption = params
+                            .caption
+                            .filter(|s| !s.trim().is_empty());
+
                         // v0.9.11：所有写入入口共用 `MemoryWriteInput`（**写入单一真源**）
-                        let memory = crate::memory_write::MemoryWriteInput {
+                        let mut memory = crate::memory_write::MemoryWriteInput {
                             content: params.content,
                             memory_type: MemoryType::try_parse(&params.memory_type),
                             importance: Some(importance),
@@ -7885,8 +8472,14 @@ pub fn build_v1_router_with_trust(
                             daoti_preview_gua: None,
                             daoti_preview_bagua: None,
                             daoti_preview_version: None,
+                            asset_hash,
+                            asset_mime,
+                            asset_size,
+                            asset_uri,
+                            caption,
                         }
                         .into_memory();
+                        memory.clip_vector = clip_vector;
 
                         // ★ P3 三阶段锁解耦：把 Jaccard 全库扫描与洛书编码移出存储锁。
                         //   阶段 1（锁内）：取快照 + 构建候选；阶段 2（锁外）：编码 + 扫描；
@@ -7921,7 +8514,7 @@ pub fn build_v1_router_with_trust(
                             );
                         }
                         match result {
-                            Ok(saved) => Ok(saved.id),
+                            Ok(saved) => Ok((saved.id, asset_missing)),
                             Err(e) => {
                                 eprintln!("[v1/remember] 记忆写入失败: {}", e);
                                 Err("remember_failed")
@@ -7931,12 +8524,22 @@ pub fn build_v1_router_with_trust(
                     .await;
 
                     match blocking {
-                        Ok(Ok(memory_id)) => Ok::<_, (StatusCode, Json<serde_json::Value>)>(
+                        Ok(Ok((memory_id, asset_missing))) => {
+                            Ok::<_, (StatusCode, Json<serde_json::Value>)>(
+                                Json(serde_json::json!({
+                                    "success": true,
+                                    "memory_id": memory_id,
+                                    "asset_missing": asset_missing,
+                                })),
+                            )
+                        }
+                        Ok(Err("asset_not_found")) => Err((
+                            StatusCode::BAD_REQUEST,
                             Json(serde_json::json!({
-                                "success": true,
-                                "memory_id": memory_id,
-                            }))
-                        ),
+                                "error": "asset_not_found",
+                                "message": "图片资产不存在：请先调用 POST /v1/assets 上传"
+                            })),
+                        )),
                         Ok(Err("store_busy")) => Err((
                             StatusCode::SERVICE_UNAVAILABLE,
                             Json(serde_json::json!({
@@ -7963,6 +8566,26 @@ pub fn build_v1_router_with_trust(
                         }
                     }
                 }
+            }
+        }))
+        // ════════════════════════════════════════════════════════════
+        // v0.11.7 多模态检索
+        // ════════════════════════════════════════════════════════════
+        //
+        // POST /v1/multimodal/search — 文本 → 图片混合检索（BM25 + CLIP）
+        .route("/multimodal/search", post({
+            let store = metrics_store.clone();
+            move |Json(body): Json<MultimodalSearchRequest>| {
+                let store = store.clone();
+                async move { multimodal_search_handler(store, trust_mode, Json(body)).await }
+            }
+        }))
+        // POST /v1/multimodal/backfill — 为已有图片记忆补算 CLIP 向量
+        .route("/multimodal/backfill", post({
+            let store = metrics_store.clone();
+            move |Json(body): Json<MultimodalBackfillRequest>| {
+                let store = store.clone();
+                async move { multimodal_backfill_handler(store, trust_mode, Json(body)).await }
             }
         }))
         // ════════════════════════════════════════════════════════════
@@ -8119,6 +8742,12 @@ pub fn build_v1_router_with_trust(
                                     daoti_preview_gua: None,
                                     daoti_preview_bagua: None,
                                     daoti_preview_version: None,
+                                    // context/migrate 只迁移文本记忆
+                                    asset_hash: None,
+                                    asset_mime: None,
+                                    asset_size: None,
+                                    asset_uri: None,
+                                    caption: None,
                                 }
                                 .into_memory();
 

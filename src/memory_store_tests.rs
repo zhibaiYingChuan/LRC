@@ -9476,4 +9476,140 @@ mod tests {
             .expect("归档列表");
         assert_eq!(archived.len(), 2, "归档可恢复，必须真的进归档");
     }
+
+    // ════════════════════════════════════════════════════════════════
+    // v0.11.7 多模态：文本 → 图片混合检索
+    // ════════════════════════════════════════════════════════════════
+
+    fn image_memory(content: &str, caption: &str, vector: Option<Vec<f32>>) -> Memory {
+        let mut m = make_test_memory(content, MemoryType::Fact);
+        m.modality = Some("image".to_string());
+        m.asset_hash = Some("a".repeat(64));
+        m.asset_mime = Some("image/png".to_string());
+        m.asset_size = Some(1024);
+        m.asset_uri = Some("assets/aaaa.png".to_string());
+        m.caption = Some(caption.to_string());
+        m.clip_vector = vector;
+        m
+    }
+
+    /// 无 CLIP 向量时必须回退到 caption BM25，且**纯文本记忆不进入候选**
+    #[test]
+    fn 多模态检索_无向量时按说明文字排序且排除纯文本记忆() {
+        let (_dir, store) = make_store();
+        store
+            .remember(image_memory("海边照片", "西湖日落 傍晚", None))
+            .expect("写入");
+        store
+            .remember(image_memory("宠物照片", "家里的橘猫", None))
+            .expect("写入");
+        store
+            .remember(make_test_memory("西湖游记文字", MemoryType::Fact))
+            .expect("写入");
+
+        let hits = store
+            .multimodal_search("西湖 日落", None, 10, None, 0.4, 0.6)
+            .expect("检索");
+        assert_eq!(
+            hits.len(),
+            1,
+            "只应命中说明文字相关的图片；纯文本记忆不得进入候选"
+        );
+        assert_eq!(hits[0].memory.content, "海边照片");
+        assert!(hits[0].text_score > 0.0);
+        assert!(hits[0].clip_score.is_none(), "无向量时不应编造 CLIP 分");
+    }
+
+    /// 有 CLIP 向量时余弦参与排序；中文查询仍可被 caption 修正
+    #[test]
+    fn 多模态检索_向量余弦参与融合排序() {
+        let (_dir, store) = make_store();
+        store
+            .remember(image_memory(
+                "图片甲",
+                "无关说明",
+                Some(vec![1.0, 0.0, 0.0]),
+            ))
+            .expect("写入");
+        store
+            .remember(image_memory(
+                "图片乙",
+                "无关说明",
+                Some(vec![0.0, 1.0, 0.0]),
+            ))
+            .expect("写入");
+
+        let hits = store
+            .multimodal_search("query", Some(&[1.0, 0.0, 0.0]), 10, None, 0.0, 1.0)
+            .expect("检索");
+        assert_eq!(hits.len(), 1, "0 分候选必须被过滤，不能列出全部图片");
+        assert_eq!(hits[0].memory.content, "图片甲", "余弦更高者应排第一");
+        assert!(
+            hits[0].clip_score.unwrap_or(0.0) > 0.0,
+            "CLIP 分必须参与排序"
+        );
+    }
+
+    /// 不同图片即使正文完全相同也**不得合并**（否则后一张图失去记忆引用）
+    #[test]
+    fn 多模态写入_不同资产不因正文相同而合并() {
+        let (_dir, store) = make_store();
+        let mut first = image_memory("西湖日落", "西湖日落", None);
+        first.asset_hash = Some("a".repeat(64));
+        let mut second = image_memory("西湖日落", "西湖日落", None);
+        second.asset_hash = Some("b".repeat(64));
+        store.remember(first).expect("写入第一张");
+        store.remember(second).expect("写入第二张");
+        assert_eq!(
+            store.stats().expect("统计").total_memories,
+            2,
+            "不同图片必须各自成条"
+        );
+
+        // 同一张图重复写入：允许合并为一条（哈希相同）
+        let mut duplicate = image_memory("西湖日落", "西湖日落", None);
+        duplicate.asset_hash = Some("a".repeat(64));
+        store.remember(duplicate).expect("重复写入");
+        assert_eq!(
+            store.stats().expect("统计").total_memories,
+            2,
+            "同一资产重复写入应合并"
+        );
+    }
+
+    /// 补算只改 `clip_vector`，不改变正文与版本号
+    #[test]
+    fn 多模态补算_只更新缺失向量且不动正文版本() {
+        let (_dir, store) = make_store();
+        store
+            .remember(image_memory("待补算图", "说明", None))
+            .expect("写入");
+        let candidates = store.image_memories_without_clip().expect("候选");
+        assert_eq!(candidates.len(), 1);
+        let (id, _hash) = candidates[0].clone();
+
+        let updated = store
+            .backfill_clip_vectors(&[(id.clone(), vec![0.6, 0.8])])
+            .expect("补算");
+        assert_eq!(updated, 1);
+        assert!(
+            store
+                .image_memories_without_clip()
+                .expect("候选")
+                .is_empty(),
+            "补算后不应再有缺向量候选"
+        );
+
+        let all = store
+            .list_memories(&crate::memory_store::ListFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("列表")
+            .0;
+        let target = all.iter().find(|m| m.id == id).expect("应存在");
+        assert_eq!(target.clip_vector.as_deref(), Some(&[0.6f32, 0.8][..]));
+        assert_eq!(target.content, "待补算图");
+        assert_eq!(target.version, 1, "补算不得虚增版本号");
+    }
 }

@@ -293,6 +293,14 @@ impl PostgresPersistence {
             "daoti_preview_gua": memory.daoti_preview_gua,
             "daoti_preview_bagua": memory.daoti_preview_bagua,
             "daoti_preview_version": memory.daoti_preview_version,
+            // v0.11.7 多模态：字段必须与 `fields::MEMORY_FIELDS` 末尾顺序一致
+            "modality": memory.modality,
+            "asset_hash": memory.asset_hash,
+            "asset_mime": memory.asset_mime,
+            "asset_size": memory.asset_size.map(|v| v as i64),
+            "asset_uri": memory.asset_uri,
+            "caption": memory.caption,
+            "clip_vector": memory.clip_vector,
         })
     }
 
@@ -352,6 +360,16 @@ impl PostgresPersistence {
         let daoti_preview_bagua: Option<String> = row.try_get("daoti_preview_bagua").ok().flatten();
         let daoti_preview_version: Option<String> =
             row.try_get("daoti_preview_version").ok().flatten();
+        // v0.11.7 多模态：旧库无这些列时 `.ok()` 落回 None（向后兼容）
+        let modality: Option<String> = row.try_get("modality").ok().flatten();
+        let asset_hash: Option<String> = row.try_get("asset_hash").ok().flatten();
+        let asset_mime: Option<String> = row.try_get("asset_mime").ok().flatten();
+        let asset_size: Option<i64> = row.try_get("asset_size").ok().flatten();
+        let asset_uri: Option<String> = row.try_get("asset_uri").ok().flatten();
+        let caption: Option<String> = row.try_get("caption").ok().flatten();
+        let clip_vector_json: Option<serde_json::Value> = row.try_get("clip_vector").ok().flatten();
+        let clip_vector: Option<Vec<f32>> =
+            clip_vector_json.and_then(|v| serde_json::from_value(v).ok());
 
         let mut memory = Memory::new(
             content,
@@ -387,6 +405,13 @@ impl PostgresPersistence {
         memory.daoti_preview_gua = daoti_preview_gua;
         memory.daoti_preview_bagua = daoti_preview_bagua;
         memory.daoti_preview_version = daoti_preview_version;
+        memory.modality = modality;
+        memory.asset_hash = asset_hash;
+        memory.asset_mime = asset_mime;
+        memory.asset_size = asset_size.and_then(|v| u64::try_from(v).ok());
+        memory.asset_uri = asset_uri;
+        memory.caption = caption;
+        memory.clip_vector = clip_vector;
 
         Ok(memory)
     }
@@ -544,6 +569,14 @@ impl Persistence for PostgresPersistence {
                 .bind(row["daoti_preview_gua"].as_str().map(|s| s.to_string()))
                 .bind(row["daoti_preview_bagua"].as_str().map(|s| s.to_string()))
                 .bind(row["daoti_preview_version"].as_str().map(|s| s.to_string()))
+                // v0.11.7 多模态追加（顺序同 MEMORY_FIELDS 末尾）
+                .bind(row["modality"].as_str().map(|s| s.to_string()))
+                .bind(row["asset_hash"].as_str().map(|s| s.to_string()))
+                .bind(row["asset_mime"].as_str().map(|s| s.to_string()))
+                .bind(row["asset_size"].as_i64())
+                .bind(row["asset_uri"].as_str().map(|s| s.to_string()))
+                .bind(row["caption"].as_str().map(|s| s.to_string()))
+                .bind(serde_json::to_string(&row["clip_vector"]).unwrap_or_default())
                 .execute(&pool)
                 .await
                 .map_err(|e| {
@@ -610,41 +643,67 @@ impl Persistence for PostgresPersistence {
         let rows: Vec<_> = memories.iter().map(Self::memory_to_row).collect();
 
         self.block_on_async(async move {
-            let mut tx = pool.begin().await.map_err(|e| PersistenceError::Other(format!("开始 PostgreSQL 全量替换事务失败: {}", e)))?;
-            sqlx::query(&format!("DELETE FROM {}", table)).execute(&mut *tx).await
+            let mut tx = pool.begin().await.map_err(|e| {
+                PersistenceError::Other(format!("开始 PostgreSQL 全量替换事务失败: {}", e))
+            })?;
+            sqlx::query(&format!("DELETE FROM {}", table))
+                .execute(&mut *tx)
+                .await
                 .map_err(|e| PersistenceError::Other(format!("事务内清空记忆失败: {}", e)))?;
+            // v0.11.7：列清单/占位符改为**单一真源派生**。修前这里是硬编码的 24 列，
+            // v0.9.11 新增的 5 个字段与 v0.11.7 的 7 个多模态字段都会被静默丢弃
+            //（INSERT 未列出的列取默认值）⇒ 全量替换后"记忆还在、字段没了"。
+            let insert_sql = format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                table,
+                crate::persistence::fields::insert_columns_sql(),
+                crate::persistence::fields::insert_placeholders_sql(),
+            );
             for row in rows {
-                sqlx::query(&format!(
-                    "INSERT INTO {} (id, content, memory_type, project, tags, importance, version, created_at, updated_at, last_accessed, ttl_days, luoshu_vector, bagua_index, bagua_category, topological_depth, privacy_level, session_id, user_id, event_id, entities, source, source_ids, confidence, version_history) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)", table
-                ))
-                .bind(row["id"].as_str().unwrap_or(""))
-                .bind(row["content"].as_str().unwrap_or(""))
-                .bind(row["memory_type"].as_str().unwrap_or("fact"))
-                .bind(row["project"].as_str())
-                .bind(serde_json::to_string(&row["tags"]).unwrap_or_default())
-                .bind(row["importance"].as_i64().unwrap_or(5) as i16)
-                .bind(row["version"].as_i64().unwrap_or(1) as i32)
-                .bind(row["created_at"].as_str().map(str::to_owned))
-                .bind(row["updated_at"].as_str().map(str::to_owned))
-                .bind(row["last_accessed"].as_str().map(str::to_owned))
-                .bind(row["ttl_days"].as_i64().map(|v| v as i32))
-                .bind(serde_json::to_string(&row["luoshu_vector"]).unwrap_or_default())
-                .bind(row["bagua_index"].as_i64().map(|v| v as i16))
-                .bind(row["bagua_category"].as_str().map(str::to_owned))
-                .bind(row["topological_depth"].as_f64().unwrap_or(0.5) as f32)
-                .bind(row["privacy_level"].as_str().unwrap_or("user"))
-                .bind(row["session_id"].as_str().map(str::to_owned))
-                .bind(row["user_id"].as_str().map(str::to_owned))
-                .bind(row["event_id"].as_str().map(str::to_owned))
-                .bind(serde_json::to_string(&row["entities"]).unwrap_or_default())
-                .bind(row["source"].as_str().map(str::to_owned))
-                .bind(serde_json::to_string(&row["source_ids"]).unwrap_or_default())
-                .bind(row["confidence"].as_f64().map(|v| v as f32))
-                .bind(serde_json::to_string(&row["version_history"]).unwrap_or_default())
-                .execute(&mut *tx).await
-                .map_err(|e| PersistenceError::Other(format!("事务内写入记忆失败: {}", e)))?;
+                sqlx::query(&insert_sql)
+                    .bind(row["id"].as_str().unwrap_or(""))
+                    .bind(row["content"].as_str().unwrap_or(""))
+                    .bind(row["memory_type"].as_str().unwrap_or("fact"))
+                    .bind(row["project"].as_str())
+                    .bind(serde_json::to_string(&row["tags"]).unwrap_or_default())
+                    .bind(row["importance"].as_i64().unwrap_or(5) as i16)
+                    .bind(row["version"].as_i64().unwrap_or(1) as i32)
+                    .bind(row["created_at"].as_str().map(str::to_owned))
+                    .bind(row["updated_at"].as_str().map(str::to_owned))
+                    .bind(row["last_accessed"].as_str().map(str::to_owned))
+                    .bind(row["ttl_days"].as_i64().map(|v| v as i32))
+                    .bind(serde_json::to_string(&row["luoshu_vector"]).unwrap_or_default())
+                    .bind(row["bagua_index"].as_i64().map(|v| v as i16))
+                    .bind(row["bagua_category"].as_str().map(str::to_owned))
+                    .bind(row["topological_depth"].as_f64().unwrap_or(0.5) as f32)
+                    .bind(row["privacy_level"].as_str().unwrap_or("user"))
+                    .bind(row["session_id"].as_str().map(str::to_owned))
+                    .bind(row["user_id"].as_str().map(str::to_owned))
+                    .bind(row["event_id"].as_str().map(str::to_owned))
+                    .bind(serde_json::to_string(&row["entities"]).unwrap_or_default())
+                    .bind(row["source"].as_str().map(str::to_owned))
+                    .bind(serde_json::to_string(&row["source_ids"]).unwrap_or_default())
+                    .bind(row["confidence"].as_f64().map(|v| v as f32))
+                    .bind(serde_json::to_string(&row["version_history"]).unwrap_or_default())
+                    .bind(row["information_gain"].as_f64().map(|v| v as f32))
+                    .bind(row["resolution"].as_str().unwrap_or("detailed"))
+                    .bind(row["daoti_preview_gua"].as_str().map(str::to_owned))
+                    .bind(row["daoti_preview_bagua"].as_str().map(str::to_owned))
+                    .bind(row["daoti_preview_version"].as_str().map(str::to_owned))
+                    .bind(row["modality"].as_str().map(str::to_owned))
+                    .bind(row["asset_hash"].as_str().map(str::to_owned))
+                    .bind(row["asset_mime"].as_str().map(str::to_owned))
+                    .bind(row["asset_size"].as_i64())
+                    .bind(row["asset_uri"].as_str().map(str::to_owned))
+                    .bind(row["caption"].as_str().map(str::to_owned))
+                    .bind(serde_json::to_string(&row["clip_vector"]).unwrap_or_default())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| PersistenceError::Other(format!("事务内写入记忆失败: {}", e)))?;
             }
-            tx.commit().await.map_err(|e| PersistenceError::Other(format!("提交 PostgreSQL 全量替换事务失败: {}", e)))?;
+            tx.commit().await.map_err(|e| {
+                PersistenceError::Other(format!("提交 PostgreSQL 全量替换事务失败: {}", e))
+            })?;
             Ok(())
         })
     }

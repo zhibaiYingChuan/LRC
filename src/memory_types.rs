@@ -338,6 +338,47 @@ pub struct Memory {
     /// 由洛书编码器自动计算：九宫格位置越靠近中心（太极），深度越小，衰减越慢
     #[serde(default = "default_topological_depth")]
     pub topological_depth: f32,
+    /// 模态（v0.11.7 多模态）：`None` = 纯文本；`"image"` = 携带图片资产。
+    ///
+    /// **为什么用字符串而不是枚举**：旧版 exe 读到未知枚举值会反序列化失败，
+    /// 字符串可保证"新版写、旧版读"时至少不炸（旧版会把它当未知字段忽略）。
+    /// 判定请统一走 [`Memory::is_image`]，不要在调用点散落字面量比较。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    /// 图片资产的内容哈希（SHA-256 十六进制，64 字符）。
+    ///
+    /// 资产以内容寻址存放在 `~/.loong-recall/assets/<hash>.<ext>`，
+    /// 同一张图重复写入只占一份磁盘。**不存绝对路径**：换机器/换目录后
+    /// 绝对路径会失效，而哈希始终可解析。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_hash: Option<String>,
+    /// 图片 MIME（由服务端嗅探魔数得出，不信任客户端声明）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_mime: Option<String>,
+    /// 图片字节数（由服务端从磁盘读取，用于展示与配额判断）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_size: Option<u64>,
+    /// 资产相对路径（`assets/<hash>.<ext>`，相对数据根目录）。
+    ///
+    /// 仅作可读性/迁移提示；解析资产**必须以 `asset_hash` 为准**，
+    /// 否则用户手动改目录后旧路径会让图片"看起来丢了"。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_uri: Option<String>,
+    /// 图片说明（用户手写或后续 OCR/视觉模型生成）。
+    ///
+    /// **中文检索的主通道**：CLIP ViT-B/32 的文本塔以英文为主，
+    /// 中文查询的跨模态召回不可靠；caption 走 BM25，是确定性的兜底。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// CLIP 图像向量（已 L2 归一化，512 维）。
+    ///
+    /// **为什么内联存储而不是独立索引**：导出/备份/迁移天然带上向量，
+    /// 不会出现"记忆还在、向量丢了"的半残状态；只有图片记忆携带该字段，
+    /// 文本记忆为 `None` 且不参与序列化，故对既有库体积影响可忽略。
+    /// 若模型未下载/被禁用，写入时为 `None`，之后可用
+    /// `/v1/multimodal/backfill` 补算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_vector: Option<Vec<f32>>,
     /// 版本号（用于冲突解决追踪，每次修正 +1）
     ///
     /// **缺省必须为 1 而非 0**（v0.9.11 / CR-43）：一条记忆自诞生即处于"第 1 版"，
@@ -493,9 +534,46 @@ impl Memory {
             event_id: None,
             entities: Vec::new(),
             topological_depth: default_topological_depth(),
+            modality: None,
+            asset_hash: None,
+            asset_mime: None,
+            asset_size: None,
+            asset_uri: None,
+            caption: None,
+            clip_vector: None,
             version: 1,
             version_history: Vec::new(),
         }
+    }
+
+    /// 是否为图片记忆（多模态）。
+    pub fn is_image(&self) -> bool {
+        self.asset_hash.is_some()
+    }
+
+    /// 附加图片资产元数据（`asset_hash` 是唯一必填项）。
+    ///
+    /// 其余字段由调用方从**服务端可信来源**填入（嗅探出的 mime、磁盘大小、
+    /// 内容寻址路径）；本方法只做字段落位与模态标记，不做文件系统校验。
+    pub fn with_image_asset(
+        mut self,
+        asset_hash: impl Into<String>,
+        asset_mime: impl Into<String>,
+        asset_size: u64,
+        asset_uri: impl Into<String>,
+    ) -> Self {
+        self.modality = Some("image".to_string());
+        self.asset_hash = Some(asset_hash.into());
+        self.asset_mime = Some(asset_mime.into());
+        self.asset_size = Some(asset_size);
+        self.asset_uri = Some(asset_uri.into());
+        self
+    }
+
+    /// 设置图片说明（多模态检索的中文兜底通道）。
+    pub fn with_caption(mut self, caption: Option<String>) -> Self {
+        self.caption = caption.filter(|s| !s.trim().is_empty());
+        self
     }
 
     /// 设置事件 ID（这条记忆来自哪一次经历）

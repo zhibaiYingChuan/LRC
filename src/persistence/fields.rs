@@ -70,6 +70,16 @@ pub const MEMORY_FIELDS: &[(&str, &str)] = &[
     ("daoti_preview_gua", "TEXT"),
     ("daoti_preview_bagua", "TEXT"),
     ("daoti_preview_version", "TEXT"),
+    // ═══ v0.11.7 多模态（图片 + CLIP）════
+    // 顺序约定：新增字段一律追加到末尾（老代码绑定位置不变）。
+    ("modality", "TEXT"),
+    ("asset_hash", "TEXT"),
+    ("asset_mime", "TEXT"),
+    ("asset_size", "BIGINT"),
+    ("asset_uri", "TEXT"),
+    ("caption", "TEXT"),
+    // 512 维 f32 向量，用 JSONB 承载；只有图片记忆非空。
+    ("clip_vector", "JSONB"),
 ];
 
 /// 字段名清单（顺序同 [`MEMORY_FIELDS`]）
@@ -173,6 +183,15 @@ mod tests {
         m.daoti_preview_bagua = Some("乾为天".to_string());
         m.daoti_preview_version = Some("pv1".to_string());
         m.topological_depth = 0.25;
+        // v0.11.7 多模态字段：必须全部非默认，否则 `skip_serializing_if` 会跳过键，
+        // 让守卫误判"字段不存在"。
+        m.modality = Some("image".to_string());
+        m.asset_hash = Some("a".repeat(64));
+        m.asset_mime = Some("image/png".to_string());
+        m.asset_size = Some(1024);
+        m.asset_uri = Some("assets/aaaa.png".to_string());
+        m.caption = Some("西湖日落".to_string());
+        m.clip_vector = Some(vec![0.1, 0.2, 0.3]);
         m.version = 2;
         m.version_history = vec![MemoryVersion {
             version: 1,

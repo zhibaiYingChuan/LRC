@@ -619,6 +619,31 @@ impl QdrantPersistence {
                 .and_then(|v| v.as_f64())
                 .map(|n| n as f32)
                 .unwrap_or(0.5),
+            // v0.11.7 多模态：旧点无这些键时落回 None
+            modality: payload
+                .get("modality")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            asset_hash: payload
+                .get("asset_hash")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            asset_mime: payload
+                .get("asset_mime")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            asset_size: payload.get("asset_size").and_then(|v| v.as_u64()),
+            asset_uri: payload
+                .get("asset_uri")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            caption: payload
+                .get("caption")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            clip_vector: payload
+                .get("clip_vector")
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
             version: 1,
             version_history: Vec::new(),
         })

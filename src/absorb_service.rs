@@ -282,6 +282,12 @@ pub async fn absorb(
                     daoti_preview_gua: None,
                     daoti_preview_bagua: None,
                     daoti_preview_version: None,
+                    // v0.11.7：吸收流程只处理文本结论，不携带图片资产
+                    asset_hash: None,
+                    asset_mime: None,
+                    asset_size: None,
+                    asset_uri: None,
+                    caption: None,
                 }
                 .into_memory();
 

@@ -4906,6 +4906,11 @@ async function importMemories(event) {
               source_timestamp_ms: mem.created_at
                 ? Date.parse(mem.created_at)
                 : undefined,
+              // v0.11.7 多模态：备份不含图片二进制。
+              // 允许缺失时降级为「保留说明文字的无图记忆」，而不是整条拒绝。
+              asset_hash: mem.asset_hash || null,
+              caption: mem.caption || null,
+              allow_missing_asset: true,
               metadata: mem
             }),
           }, 30000);
@@ -8559,8 +8564,71 @@ function openQuickAdd() {
   if (eventIdEl) eventIdEl.value = '';
   if (entitiesEl) entitiesEl.value = '';
   if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+  // v0.11.7 多模态：重置图片选择与说明
+  const imageEl = document.getElementById('quick-add-image');
+  const previewEl = document.getElementById('quick-add-image-preview');
+  const thumbEl = document.getElementById('quick-add-image-thumb');
+  const captionEl = document.getElementById('quick-add-caption');
+  if (imageEl) {
+    imageEl.value = '';
+    imageEl.onchange = previewQuickAddImage;
+  }
+  if (previewEl) previewEl.style.display = 'none';
+  if (thumbEl) thumbEl.removeAttribute('src');
+  if (captionEl) captionEl.value = '';
   modal.hidden = false;
   if (contentEl) setTimeout(() => contentEl.focus(), 60);
+}
+
+/** v0.11.7：选择图片后本地预览；不合法（格式/大小）时立即提示并清空。 */
+function previewQuickAddImage() {
+  const input = document.getElementById('quick-add-image');
+  const preview = document.getElementById('quick-add-image-preview');
+  const thumb = document.getElementById('quick-add-image-thumb');
+  const errEl = document.getElementById('quick-add-error');
+  const file = input && input.files && input.files[0];
+  if (!file) {
+    if (preview) preview.style.display = 'none';
+    if (thumb) thumb.removeAttribute('src');
+    return;
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    if (errEl) { errEl.style.display = 'block'; errEl.textContent = '图片超过 10MB，请压缩后再试'; }
+    input.value = '';
+    if (preview) preview.style.display = 'none';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (thumb) thumb.src = reader.result;
+    if (preview) preview.style.display = 'flex';
+    if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+  };
+  reader.onerror = () => {
+    if (errEl) { errEl.style.display = 'block'; errEl.textContent = '读取图片失败，请重试'; }
+  };
+  reader.readAsDataURL(file);
+}
+
+/** v0.11.7：移除已选图片（不清空正文/说明）。 */
+function clearQuickAddImage() {
+  const input = document.getElementById('quick-add-image');
+  const preview = document.getElementById('quick-add-image-preview');
+  const thumb = document.getElementById('quick-add-image-thumb');
+  if (input) input.value = '';
+  if (thumb) thumb.removeAttribute('src');
+  if (preview) preview.style.display = 'none';
+}
+window.clearQuickAddImage = clearQuickAddImage;
+
+/** 读取 File 为 data URL（供上传端点使用）。 */
+function readFileAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+  });
 }
 
 // 关闭新增记忆弹窗
@@ -8583,9 +8651,13 @@ async function submitQuickAddMemory() {
   if (!contentEl || !typeSel) return;
 
   const content = contentEl.value.trim();
-  // 内容必填校验
-  if (!content) {
-    if (errEl) { errEl.style.display = 'block'; errEl.textContent = '内容不能为空'; }
+  // v0.11.7：图片记忆允许正文留空（用图片说明/文件名兜底）；纯文本仍必填。
+  const imageEl = document.getElementById('quick-add-image');
+  const captionEl = document.getElementById('quick-add-caption');
+  const imageFile = imageEl && imageEl.files ? imageEl.files[0] : null;
+  const caption = captionEl ? captionEl.value.trim() : '';
+  if (!content && !imageFile) {
+    if (errEl) { errEl.style.display = 'block'; errEl.textContent = '内容不能为空（或选择一张图片）'; }
     contentEl.focus();
     return;
   }
@@ -8611,19 +8683,45 @@ async function submitQuickAddMemory() {
 
   try {
     await syncSidecarApiBase();
+    // ① 有图片时先上传资产（内容寻址），拿到哈希后再写记忆。
+    //    分两步而非一个请求：图片上传可能较慢，先失败就不会产生"半条记忆"。
+    let assetHash = null;
+    if (imageFile) {
+      if (saveBtn) saveBtn.textContent = '上传图片中…';
+      const dataUrl = await readFileAsDataURL(imageFile);
+      const uploadRes = await fetchWithTimeout(window.API_BASE + '/v1/assets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data_base64: dataUrl }),
+      }, 60000);
+      const uploadData = await uploadRes.json().catch(() => ({}));
+      if (!uploadRes.ok) {
+        throw new Error(uploadData.message || ('图片上传失败（HTTP ' + uploadRes.status + '）'));
+      }
+      assetHash = uploadData.asset_hash;
+      if (!assetHash) throw new Error('图片上传未返回资产哈希');
+    }
+
+    // ② 写记忆。正文留空时用说明/文件名兜底，保证 content 非空。
+    const effectiveContent = content
+      || caption
+      || (imageFile ? (imageFile.name || '图片记忆') : '');
+    if (saveBtn) saveBtn.textContent = '保存中…';
     const res = await fetchWithTimeout(window.API_BASE + '/v1/memories/remember', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        content,
+        content: effectiveContent,
         memory_type: typeSel.value || 'fact',
         importance,
         tags,
         project,
         event_id: eventId,
         entities,
+        asset_hash: assetHash,
+        caption: caption || null,
       }),
-    }, 15000);
+    }, 60000);
     if (!res.ok) {
       const errBody = await res.json().catch(() => null);
       throw new Error((errBody && errBody.message) || ('记忆写入失败（HTTP ' + res.status + '）'));
@@ -9652,6 +9750,7 @@ async function loadMaintenancePage() {
       loadMaintenanceOverview(),
       loadMaintenanceRegulator(),
       loadMaintenanceVersions(),
+      loadMaintenanceClip(),
     ]);
     bindMaintenanceActions();
   } catch (e) {
@@ -9738,6 +9837,134 @@ async function loadMaintenanceVersions() {
       (data.cli_path ? `<br><span class="text-dim">${htmlescape(data.cli_path)}</span>` : '');
   } catch (e) {
     maintSet('maint-version', '版本检查失败：' + e.message, true);
+  }
+}
+
+// ── v0.11.7 视觉模型（CLIP）────────────────────────────────
+let _maintClipStatus = null;
+
+async function loadMaintenanceClip() {
+  try {
+    const data = await maintGet('/api/clip/status', 30000);
+    _maintClipStatus = data;
+    const el = maintEl('maint-clip');
+    if (!el) return;
+    const labels = {
+      disabled: '已禁用',
+      not_downloaded: '未下载',
+      ready: '已下载（未加载）',
+      loaded: '已加载',
+      error: '加载失败',
+      unavailable: '当前构建不支持',
+    };
+    const label = labels[data.state] || data.state || '未知';
+    const gb = (n) => (Number(n || 0) / 1024 / 1024 / 1024).toFixed(2);
+    const toggleBtn = maintEl('maint-clip-toggle');
+    if (toggleBtn) toggleBtn.textContent = data.disabled ? '启用' : '禁用';
+    el.innerHTML =
+      `状态：<b>${htmlescape(label)}</b>` +
+      (data.downloading ? ' · <b>下载中…</b>' : '') +
+      ` · 磁盘 ${gb(data.disk_bytes)} GB / 约 ${gb(data.expected_disk_bytes)} GB` +
+      ` · 内存约 ${num(data.ram_estimate_mb || 0)} MB` +
+      `<br><span class="text-dim">${htmlescape(data.model_dir || '')}</span>` +
+      (data.message ? `<br><span class="text-dim">${htmlescape(data.message)}</span>` : '');
+  } catch (e) {
+    maintSet('maint-clip', '读取视觉模型状态失败：' + e.message, true);
+  }
+}
+
+async function downloadClipModel() {
+  // 已下载时直接提示，避免用户重复点击触发"删掉好模型重下"的边界。
+  try {
+    const status = _maintClipStatus || await maintGet('/api/clip/status', 30000);
+    if (status.downloaded) {
+      maintSet('maint-clip-result', '视觉模型已下载，无需重复下载。');
+      return;
+    }
+  } catch (e) {
+    // 状态读取失败不阻断下载尝试，后端还会再判一次
+  }
+  const ok = await showConfirm(
+    '视觉模型约 577 MB，下载后首次使用会占用约 1 GB 内存。未下载时图片检索仍可用（按说明文字匹配）。确定下载？',
+    '下载视觉模型'
+  );
+  if (!ok) return;
+  try {
+    await maintPost('/api/clip/download', {}, 30000);
+    maintSet('maint-clip-result', '下载已开始，正在等待完成（约 577 MB）…');
+    for (let i = 0; i < 200; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      const data = await maintGet('/api/clip/status', 30000);
+      await loadMaintenanceClip();
+      if (!data.downloading) {
+        maintSet(
+          'maint-clip-result',
+          data.downloaded ? '视觉模型下载完成。' : '下载未完成，请检查网络/镜像后重试。',
+          !data.downloaded
+        );
+        return;
+      }
+    }
+    maintSet('maint-clip-result', '下载仍在进行中，可稍后刷新状态。');
+  } catch (e) {
+    maintSet('maint-clip-result', '下载失败：' + e.message, true);
+  }
+}
+
+async function toggleClipModel() {
+  try {
+    const status = _maintClipStatus || await maintGet('/api/clip/status', 30000);
+    const nextDisabled = !status.disabled;
+    if (nextDisabled) {
+      const ok = await showConfirm(
+        '禁用会立即卸载模型并释放约 1 GB 内存；图片检索将回退到说明文字。确定禁用？',
+        '禁用视觉模型'
+      );
+      if (!ok) return;
+    }
+    await maintPost('/api/clip/toggle', { disabled: nextDisabled }, 30000);
+    maintSet('maint-clip-result', nextDisabled ? '视觉模型已禁用。' : '视觉模型已启用（下次使用时加载）。');
+    await loadMaintenanceClip();
+  } catch (e) {
+    maintSet('maint-clip-result', '切换失败：' + e.message, true);
+  }
+}
+
+async function backfillClipVectors() {
+  try {
+    const dry = await maintPost('/v1/multimodal/backfill', { dry_run: true }, 120000);
+    const candidates = Number(dry.candidates || 0);
+    if (candidates === 0) {
+      maintSet('maint-clip-result', '没有需要补算向量的图片记忆。');
+      return;
+    }
+    const ok = await showConfirm(
+      `将为 ${candidates} 条缺向量的图片记忆补算 CLIP 向量（只改向量，不改正文）。确定继续？`,
+      '补算图片向量'
+    );
+    if (!ok) return;
+    const res = await maintPost('/v1/multimodal/backfill', { dry_run: false }, 600000);
+    maintSet(
+      'maint-clip-result',
+      `补算完成：候选 ${num(res.candidates || 0)} 条，已更新 ${num(res.updated || 0)} 条，失败 ${num(res.failed || 0)} 条。`
+    );
+  } catch (e) {
+    maintSet('maint-clip-result', '补算失败：' + e.message, true);
+  }
+}
+
+async function deleteClipModel() {
+  const ok = await showConfirm(
+    '将删除本地视觉模型文件（约 577 MB），之后图片检索回退到说明文字。确定删除？',
+    '删除视觉模型'
+  );
+  if (!ok) return;
+  try {
+    await maintPost('/api/clip/delete', {}, 60000);
+    maintSet('maint-clip-result', '视觉模型已删除。');
+    await loadMaintenanceClip();
+  } catch (e) {
+    maintSet('maint-clip-result', '删除失败：' + e.message, true);
   }
 }
 
@@ -10099,6 +10326,12 @@ function bindMaintenanceActions() {
   bind('maint-reg-unfreeze', () => runRegulatorAction(false));
   bind('maint-reg-reset', () => runRegulatorAction(true));
   bind('maint-version-refresh', () => loadMaintenanceVersions());
+  // v0.11.7 视觉模型
+  bind('maint-clip-refresh', () => loadMaintenanceClip());
+  bind('maint-clip-download', () => downloadClipModel());
+  bind('maint-clip-toggle', () => toggleClipModel());
+  bind('maint-clip-backfill', () => backfillClipVectors());
+  bind('maint-clip-delete', () => deleteClipModel());
 }
 
 /**
@@ -10526,6 +10759,32 @@ function retryMemorySearch() {
 }
 window.retryMemorySearch = retryMemorySearch;
 
+// v0.11.7：图片资产缺失时隐藏破图（CSP 禁止内联 onerror，故统一用捕获监听）
+document.addEventListener('error', (event) => {
+  const target = event.target;
+  if (target && target.tagName === 'IMG' && target.dataset && target.dataset.hideOnError === '1') {
+    target.style.display = 'none';
+  }
+}, true);
+
+// v0.11.7：切换「图片语义检索」后，若已有查询则立即重搜
+(function bindMultimodalSearchToggle() {
+  const bind = () => {
+    const toggle = document.getElementById('memory-search-multimodal');
+    if (!toggle || toggle.dataset.bound === '1') return;
+    toggle.dataset.bound = '1';
+    toggle.addEventListener('change', () => {
+      const input = document.getElementById('memory-search-input');
+      if (input && input.value.trim()) debouncedMemorySearch();
+    });
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bind);
+  } else {
+    bind();
+  }
+})();
+
 // v0.8.4 Step 11 / G037：搜索请求的 AbortController，避免快速输入触发竞态
 let searchAbortController = null;
 
@@ -10611,6 +10870,13 @@ async function searchMemories() {
   }
   searchAbortController = new AbortController();
   const currentSignal = searchAbortController.signal;
+
+  // v0.11.7：勾选「图片语义检索」时走多模态端点（只返回图片记忆）
+  const multimodalToggle = document.getElementById('memory-search-multimodal');
+  if (multimodalToggle && multimodalToggle.checked) {
+    await searchImageMemories(query, resultsEl, currentSignal);
+    return;
+  }
 
   // 显示加载骨架屏
   resultsEl.innerHTML = `
@@ -10765,6 +11031,64 @@ function renderAssociatedMemories(items) {
 window.renderAssociatedMemories = renderAssociatedMemories;
 
 /**
+ * v0.11.7 多模态：文本 → 图片检索。
+ *
+ * 后端在视觉模型可用时用 CLIP 余弦 + caption BM25 融合；不可用时
+ * 自动回退 caption 文本检索（mode=text_fallback），前端只负责展示
+ * 「这次用的是哪条通道」，不自行猜测。
+ */
+async function searchImageMemories(query, resultsEl, signal) {
+  resultsEl.innerHTML = `
+    <div class="skeleton skeleton-text title" style="margin-bottom: 8px;"></div>
+    <div class="skeleton skeleton-text" style="margin-bottom: 8px;"></div>
+    <div class="skeleton skeleton-text short"></div>
+  `;
+  try {
+    await syncSidecarApiBase();
+    const response = await fetchWithTimeout(`${window.API_BASE}/v1/multimodal/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, top_k: 20 }),
+      signal,
+    }, 60000);
+    if (signal && signal.aborted) return;
+    const data = await safeJson(response);
+    if (!response.ok) {
+      throw new Error((data && data.message) || ('图片检索失败（HTTP ' + response.status + '）'));
+    }
+    const items = Array.isArray(data.items) ? data.items : [];
+    const modeLabel = data.mode === 'clip+text' ? 'CLIP + 文本说明' : '仅文本说明（视觉模型未启用）';
+    const summaryEl = document.getElementById('memory-list-summary');
+    if (summaryEl) summaryEl.textContent = `图片检索：${items.length} 条 · ${modeLabel}`;
+    if (items.length === 0) {
+      resultsEl.innerHTML = `
+        <div class="memory-search-empty">
+          <img class="empty-icon" src="/assets/icons/icon-search-lrc.svg" alt="">
+          <div class="empty-poem">还没有可检索的图片</div>
+          <p class="text-sm text-dim">点「记一笔」时选择一张图片，并填一句说明（如「西湖日落」）。</p>
+        </div>`;
+      return;
+    }
+    // 复用既有卡片渲染（详情面板、缩略图、data-action 绑定全部同源）。
+    // 多模态端点返回 created_at_ms；补出 created_at 以兼容时间筛选与详情面板。
+    const memories = items.map((m) => ({
+      ...m,
+      created_at: m.created_at || (m.created_at_ms ? new Date(m.created_at_ms).toISOString() : ''),
+    }));
+    renderMemoryResults(memories, new Map());
+    if (summaryEl) summaryEl.textContent = `图片检索：${items.length} 条 · ${modeLabel}`;
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    resultsEl.innerHTML = `
+      <div class="memory-search-empty">
+        <img class="empty-icon" src="/assets/icons/icon-search-lrc.svg" alt="">
+        <div class="empty-poem">图片检索出错</div>
+        <p class="text-sm text-dim">${htmlescape(err.message || String(err))}</p>
+      </div>`;
+  }
+}
+
+/**
  * v0.9.6 G6 新增：统一渲染记忆结果（enrich 搜索与 list 全部记忆共用）
  * 应用类型/重要性/时间筛选，生成卡片流并更新全局缓存供详情面板按索引查找。
  * @param {Array} memories - 记忆数组
@@ -10855,8 +11179,13 @@ function renderMemoryResults(memories, explanationById) {
       : '';
     // v0.8.4 Step 9 / G025 修复：移除内联 onclick，改用 data-action + data-arg（索引）
     // v0.9.7 无障碍修复（D-9）：补 role/tabindex/aria-label，使记忆卡可键盘聚焦并被读屏播报
+    // v0.11.7 多模态：图片记忆显示缩略图（内容寻址 URL 可长期缓存）
+    const thumb = memory.asset_hash
+      ? `<img class="memory-card-thumb" src="${window.API_BASE}/v1/assets/${encodeURIComponent(String(memory.asset_hash))}" alt="" loading="lazy" data-hide-on-error="1" style="max-width:100%;max-height:180px;border-radius:8px;display:block;margin-bottom:8px;object-fit:cover;">`
+      : '';
     return `
       <div class="memory-card-item ${typeClass}" data-action="openMemoryDetail" data-memory-id="${htmlescape(String(memory.id || ''))}" role="button" tabindex="0" aria-label="查看记忆详情：${htmlescape(preview)}">
+        ${thumb}
         <div class="memory-card-preview">${htmlescape(preview)}</div>
         ${why}
         <div class="memory-card-meta">
@@ -10984,8 +11313,12 @@ function openMemoryDetail(memoryOrIndex) {
     </div>`;
   })() : '';
 
+  const detailImage = memory.asset_hash
+    ? `<img src="${window.API_BASE}/v1/assets/${encodeURIComponent(String(memory.asset_hash))}" alt="记忆图片" data-hide-on-error="1" style="max-width:100%;max-height:360px;border-radius:10px;display:block;margin:8px 0 12px;object-fit:contain;">`
+    : '';
   content.innerHTML = `
     <h3>${htmlescape(memory.content ? memory.content.substring(0, 50) + '...' : '记忆详情')}</h3>
+    ${detailImage}
     <div class="memory-detail-fulltext">${htmlescape(memory.content || '')}</div>
     <div class="memory-detail-metadata">
       <span class="label">记忆类型</span>

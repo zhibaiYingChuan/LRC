@@ -58,6 +58,16 @@ pub struct MemoryWriteInput {
     pub daoti_preview_bagua: Option<String>,
     /// 道体预判：版本
     pub daoti_preview_version: Option<String>,
+    /// v0.11.7 多模态：图片资产哈希（`None` = 纯文本记忆）
+    pub asset_hash: Option<String>,
+    /// 图片 MIME（由服务端嗅探后填入，不接受客户端声明）
+    pub asset_mime: Option<String>,
+    /// 图片字节数（由服务端从磁盘读取）
+    pub asset_size: Option<u64>,
+    /// 资产相对路径（`assets/<hash>.<ext>`）
+    pub asset_uri: Option<String>,
+    /// 图片说明（中文检索兜底通道）
+    pub caption: Option<String>,
 }
 
 impl MemoryWriteInput {
@@ -99,6 +109,17 @@ impl MemoryWriteInput {
         m.daoti_preview_gua = self.daoti_preview_gua;
         m.daoti_preview_bagua = self.daoti_preview_bagua;
         m.daoti_preview_version = self.daoti_preview_version;
+        // v0.11.7 多模态：只有哈希存在才标记为图片记忆。
+        // `modality` 不单独由入参决定——它必须与 `asset_hash` 同源，
+        // 否则会出现"标记为图片但没有资产"的半残记忆。
+        if let Some(hash) = self.asset_hash.filter(|h| !h.trim().is_empty()) {
+            m.modality = Some("image".to_string());
+            m.asset_hash = Some(hash);
+            m.asset_mime = self.asset_mime;
+            m.asset_size = self.asset_size;
+            m.asset_uri = self.asset_uri;
+            m.caption = self.caption.filter(|s| !s.trim().is_empty());
+        }
         if let Some(ts) = self.source_timestamp {
             m = m.with_created_at(ts);
         }
@@ -188,6 +209,30 @@ pub fn apply_merge(incoming: &Memory, existing: &mut Memory) -> MergeOutcome {
     // ⑩ 源时间：取更早者（决策 1）
     if incoming.created_at < existing.created_at {
         existing.created_at = incoming.created_at;
+    }
+    // ⑪ v0.11.7 多模态：资产**只补全、不覆盖**。
+    //
+    // 为什么不能像 tags 那样取新值：相似合并会把"内容相近"的两条记忆并成一条。
+    // 若两条各自带不同的图片，覆盖会让其中一张图**永久失去引用**（资产还在磁盘，
+    // 但没有任何记忆指向它），且用户无法察觉。保留既有资产是保守方向。
+    // caption 是描述性文本，取新值（最新表述）。
+    if existing.asset_hash.is_none() && incoming.asset_hash.is_some() {
+        existing.modality = incoming.modality.clone();
+        existing.asset_hash = incoming.asset_hash.clone();
+        existing.asset_mime = incoming.asset_mime.clone();
+        existing.asset_size = incoming.asset_size;
+        existing.asset_uri = incoming.asset_uri.clone();
+        existing.clip_vector = incoming.clip_vector.clone();
+    } else if existing.asset_hash == incoming.asset_hash
+        && existing.clip_vector.is_none()
+        && incoming.clip_vector.is_some()
+    {
+        // 同一张图重复写入：此前因模型未下载/未加载而没有向量，
+        // 现在补上了就顺手刷新，避免必须走一次 backfill。
+        existing.clip_vector = incoming.clip_vector.clone();
+    }
+    if incoming.caption.is_some() {
+        existing.caption = incoming.caption.clone();
     }
     MergeOutcome { content_changed }
 }
@@ -399,6 +444,11 @@ mod tests {
             daoti_preview_gua: Some("乾".into()),
             daoti_preview_bagua: Some("乾为天".into()),
             daoti_preview_version: Some("pv1".into()),
+            asset_hash: Some("a".repeat(64)),
+            asset_mime: Some("image/png".into()),
+            asset_size: Some(2048),
+            asset_uri: Some("assets/aaaa.png".into()),
+            caption: Some("西湖日落".into()),
         };
         let m = input.into_memory();
         assert_eq!(m.content, "和爸妈去西湖");
@@ -416,6 +466,13 @@ mod tests {
         assert_eq!(m.daoti_preview_bagua.as_deref(), Some("乾为天"));
         assert_eq!(m.daoti_preview_version.as_deref(), Some("pv1"));
         assert_eq!(m.created_at, ts, "源时间必须回填到 created_at");
+        // v0.11.7 多模态字段透传
+        assert_eq!(m.modality.as_deref(), Some("image"));
+        assert_eq!(m.asset_hash, Some("a".repeat(64)));
+        assert_eq!(m.asset_mime.as_deref(), Some("image/png"));
+        assert_eq!(m.asset_size, Some(2048));
+        assert_eq!(m.asset_uri.as_deref(), Some("assets/aaaa.png"));
+        assert_eq!(m.caption.as_deref(), Some("西湖日落"));
     }
 
     /// 缺省路径零行为变更：不给字段时的默认值必须与历史一致
@@ -428,6 +485,53 @@ mod tests {
         assert!(m.event_id.is_none());
         assert!(m.entities.is_empty());
         assert!(m.user_id.is_none());
+        // 多模态缺省：纯文本记忆不得被标记为 image
+        assert!(!m.is_image());
+        assert!(m.modality.is_none());
+        assert!(m.clip_vector.is_none());
+    }
+
+    /// v0.11.7 多模态：资产合并**只补全、不覆盖**（避免相似合并吞掉已有图片引用）
+    #[test]
+    fn merge_never_overwrites_existing_asset() {
+        let mut existing = mem("西湖日落");
+        existing.asset_hash = Some("old".into());
+        existing.modality = Some("image".into());
+        existing.caption = Some("旧说明".into());
+
+        let mut incoming = mem("西湖日落");
+        incoming.asset_hash = Some("new".into());
+        incoming.modality = Some("image".into());
+        incoming.caption = Some("新说明".into());
+
+        apply_merge(&incoming, &mut existing);
+        assert_eq!(existing.asset_hash.as_deref(), Some("old"));
+        assert_eq!(
+            existing.caption.as_deref(),
+            Some("新说明"),
+            "caption 取最新表述"
+        );
+
+        // 反向：已有记忆无资产时允许补全
+        let mut text_only = mem("西湖日落");
+        apply_merge(&incoming, &mut text_only);
+        assert_eq!(text_only.asset_hash.as_deref(), Some("new"));
+        assert_eq!(text_only.modality.as_deref(), Some("image"));
+    }
+
+    /// 同一张图重复写入：已有条目缺向量时，应顺手补上新算出的向量
+    #[test]
+    fn merge_fills_clip_vector_for_same_asset() {
+        let mut existing = mem("西湖日落");
+        existing.asset_hash = Some("same".into());
+        existing.clip_vector = None;
+
+        let mut incoming = mem("西湖日落");
+        incoming.asset_hash = Some("same".into());
+        incoming.clip_vector = Some(vec![0.1, 0.2]);
+
+        apply_merge(&incoming, &mut existing);
+        assert_eq!(existing.clip_vector.as_deref(), Some(&[0.1f32, 0.2][..]));
     }
 
     // ════ 决策 1：created_at 取更早者（三情形 + 幂等）════
