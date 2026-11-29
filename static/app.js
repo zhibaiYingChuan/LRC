@@ -9281,7 +9281,90 @@ function renderHealthGuidance(m) {
 }
 
 /**
- * 绑定「记忆库维护」三个按钮（幂等，可在首屏/降级/数据刷新时重复调用）。
+ * v0.11.7：填充「按项目归档」下拉框。
+ *
+ * 只列真实项目（排除 `_global_`）：无项目归属的记忆往往是用户长期积累的
+ * 通用记忆，误选会把整库主干一次归档；该能力保留给 CLI 显式调用。
+ */
+let _maintenanceProjectsLoading = false;
+async function loadMaintenanceProjects(force) {
+  const select = document.getElementById('health-project-select');
+  if (!select) return;
+  if (select.dataset.loaded === '1' && !force) return;
+  if (_maintenanceProjectsLoading) return;
+  _maintenanceProjectsLoading = true;
+  try {
+    const res = await fetchWithTimeout(API_BASE + '/v1/memories/stats', {}, 15000);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const entries = Object.entries(data.by_project || {})
+      .filter(([project, count]) => project && project !== '_global_' && Number(count) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]));
+    select.innerHTML = '';
+    if (entries.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '没有可归档的项目';
+      select.appendChild(opt);
+      select.dataset.loaded = '1';
+      return;
+    }
+    for (const [project, count] of entries) {
+      const opt = document.createElement('option');
+      opt.value = project;
+      opt.textContent = `${getProjectDisplayName(project)}（${num(count)} 条）`;
+      select.appendChild(opt);
+    }
+    select.dataset.loaded = '1';
+  } catch (e) {
+    select.innerHTML = '<option value="">读取项目失败</option>';
+  } finally {
+    _maintenanceProjectsLoading = false;
+  }
+}
+
+/** v0.11.7：按项目归档（dryRun=true 只统计，不写库）。 */
+async function postArchiveProject(project, dryRun, limit) {
+  const body = { project, dry_run: dryRun };
+  if (limit) body.limit = limit;
+  try {
+    const res = await fetchWithTimeout(API_BASE + '/v1/memories/archive-by-project', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }, 120000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    }
+    return data;
+  } catch (e) {
+    // 统一收敛错误文案；调用方只负责展示，不重复拼装底层错误。
+    throw new Error(e && e.message ? e.message : String(e));
+  }
+}
+
+/** v0.11.7：归档近重复副本（每组保留一条，dryRun=true 只统计）。 */
+async function postArchiveDuplicates(dryRun) {
+  try {
+    const res = await fetchWithTimeout(API_BASE + '/v1/memories/archive-duplicates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ threshold: 0.85, dry_run: dryRun }),
+    }, 120000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    }
+    return data;
+  } catch (e) {
+    // 统一收敛错误文案；调用方只负责展示，不重复拼装底层错误。
+    throw new Error(e && e.message ? e.message : String(e));
+  }
+}
+
+/**
+ * 绑定「记忆库维护」按钮（幂等，可在首屏/降级/数据刷新时重复调用）。
  *
  * v0.11 独立审查修复：此前 handler 只在健康数据**成功**分支里绑定，
  * 首屏索引期/服务不可达时按钮全死，却宣称"维护操作仍可执行"。
@@ -9293,6 +9376,21 @@ function bindHealthActions() {
     el.textContent = text;
     el.style.color = isError ? 'var(--lrc-朱砂-500, #b23a2f)' : 'var(--lrc-墨韵-500)';
   };
+  const setProjectResult = (text, isError) => {
+    const el = document.getElementById('health-project-result');
+    if (!el) return;
+    el.textContent = text;
+    el.style.color = isError ? 'var(--lrc-朱砂-500, #b23a2f)' : 'var(--lrc-墨韵-500)';
+  };
+  const setDupResult = (text, isError) => {
+    const el = document.getElementById('health-dups-result');
+    if (!el) return;
+    el.textContent = text;
+    el.style.color = isError ? 'var(--lrc-朱砂-500, #b23a2f)' : 'var(--lrc-墨韵-500)';
+  };
+
+  // 项目下拉框按需加载一次（归档后强制刷新计数）
+  loadMaintenanceProjects(false);
 
   const reencodeBtn = document.getElementById('btn-health-reencode');
   if (reencodeBtn && !reencodeBtn.dataset.bound) {
@@ -9319,8 +9417,10 @@ function bindHealthActions() {
         '归档过期记忆'
       );
       if (!ok) return;
-      setResult('正在归档过期记忆...');
+      setResult('正在备份（全量）…');
       try {
+        await maintBackup();
+        setResult('正在归档过期记忆...');
         const res = await fetchWithTimeout(API_BASE + '/v1/memories/archive-expired', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -9348,6 +9448,138 @@ function bindHealthActions() {
       backupMemories();
     };
   }
+
+  // v0.11.7：按项目归档（先 dry-run 预览，再二次确认，最后分块执行）
+  const projectBtn = document.getElementById('btn-health-project-archive');
+  if (projectBtn && !projectBtn.dataset.bound) {
+    projectBtn.dataset.bound = '1';
+    projectBtn.onclick = async () => {
+      const select = document.getElementById('health-project-select');
+      const project = select ? select.value : '';
+      if (!project) {
+        setProjectResult('请先选择一个项目。', true);
+        return;
+      }
+      projectBtn.disabled = true;
+      let archived = 0;
+      try {
+        setProjectResult('正在统计将要归档的条数…');
+        const dry = await postArchiveProject(project, true);
+        const matched = Number(dry.matched || 0);
+        if (matched === 0) {
+          setProjectResult('该项目没有可归档的记忆。');
+          return;
+        }
+        const ok = await showConfirm(
+          `将归档项目「${project}」的 ${matched} 条记忆。\n\n` +
+          '归档后这些记忆不再参与检索与统计，但可在归档中恢复，不会删除原始内容。\n' +
+          '建议先导出备份。确定继续？',
+          '按项目归档'
+        );
+        if (!ok) {
+          setProjectResult('已取消。');
+          return;
+        }
+        setProjectResult('正在备份（全量）…');
+        await maintBackup();
+        // 分块执行：单次最多 500 条，避免大批量归档撞上 120s 外层超时。
+        for (let i = 0; i < 100; i++) {
+          const chunk = Math.min(500, matched - archived);
+          if (chunk <= 0) break;
+          const res = await postArchiveProject(project, false, chunk);
+          const n = Number(res.archived || 0);
+          archived += n;
+          setProjectResult(`正在归档… 已完成 ${archived}/${matched} 条`);
+          if (n === 0 || n < chunk) break;
+        }
+        const remaining = matched > archived
+          ? `（仍有 ${matched - archived} 条未归档，请再次执行）`
+          : '';
+        setProjectResult(`已归档 ${archived} 条项目「${project}」的记忆。${remaining}`);
+        showToast(`已归档 ${archived} 条记忆`, 'success', 4000);
+        await loadMaintenanceProjects(true);
+        loadDaoMetrics();
+      } catch (e) {
+        setProjectResult(`归档失败（已归档 ${archived} 条）：` + e.message, true);
+      } finally {
+        projectBtn.disabled = false;
+      }
+    };
+  }
+
+  // v0.11.7：近重复检测
+  const dupCheckBtn = document.getElementById('btn-health-dups-check');
+  if (dupCheckBtn && !dupCheckBtn.dataset.bound) {
+    dupCheckBtn.dataset.bound = '1';
+    dupCheckBtn.onclick = async () => {
+      setDupResult('正在检测近重复记忆…');
+      try {
+        const res = await fetchWithTimeout(
+          API_BASE + '/v1/memories/duplicates?threshold=0.85&limit=50',
+          {},
+          120000
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.message || data.error || ('HTTP ' + res.status));
+        }
+        const groups = Array.isArray(data.groups) ? data.groups : [];
+        const ids = groups.reduce((sum, g) => sum + (g.memory_ids || []).length, 0);
+        if (groups.length === 0) {
+          setDupResult('未发现近重复记忆。');
+        } else {
+          setDupResult(
+            `发现 ${groups.length} 组近重复，共 ${ids} 条` +
+            (data.truncated ? '（结果已截断）' : '') +
+            '；归档时每组保留重要性最高的一条。'
+          );
+        }
+      } catch (e) {
+        setDupResult('检测失败：' + e.message, true);
+      }
+    };
+  }
+
+  // v0.11.7：归档近重复副本
+  const dupArchiveBtn = document.getElementById('btn-health-dups-archive');
+  if (dupArchiveBtn && !dupArchiveBtn.dataset.bound) {
+    dupArchiveBtn.dataset.bound = '1';
+    dupArchiveBtn.onclick = async () => {
+      dupArchiveBtn.disabled = true;
+      try {
+        setDupResult('正在统计将要归档的副本…');
+        const dry = await postArchiveDuplicates(true);
+        const matched = Number(dry.matched || 0);
+        if (matched === 0) {
+          setDupResult('没有需要归档的重复副本。');
+          return;
+        }
+        const ok = await showConfirm(
+          `将归档 ${matched} 条近重复副本（每组保留重要性最高的一条）。\n\n` +
+          '归档可恢复，不会删除原始内容。近重复是近似判断，建议先「检测」确认范围。确定继续？',
+          '归档重复副本'
+        );
+        if (!ok) {
+          setDupResult('已取消。');
+          return;
+        }
+        setDupResult('正在备份（全量）…');
+        await maintBackup();
+        const res = await postArchiveDuplicates(false);
+        const archived = Number(res.archived || 0);
+        setDupResult(
+          `已归档 ${archived} 条近重复副本。` +
+          '若仍有剩余（单次最多处理 50 组），可再次点击归档。'
+        );
+        showToast(`已归档 ${archived} 条重复副本`, 'success', 4000);
+        loadDaoMetrics();
+      } catch (e) {
+        setDupResult('归档失败：' + e.message, true);
+      } finally {
+        dupArchiveBtn.disabled = false;
+      }
+    };
+  }
 }
 
 // 首屏即绑定（不依赖健康数据是否可用）
@@ -9355,6 +9587,518 @@ if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', bindHealthActions);
 } else {
   bindHealthActions();
+}
+
+// ════════════════════════════════════════════════════════════════
+// v0.11.7：记忆库维护页
+// 统一协议：备份 → dry-run → 二次确认 → 执行 → 刷新
+// ════════════════════════════════════════════════════════════════
+
+let _maintDupGroups = [];
+let _maintAnnCandidates = [];
+let _maintAnnotateId = null;
+
+function maintEl(id) {
+  return document.getElementById(id);
+}
+
+function maintSet(id, text, isError) {
+  const el = maintEl(id);
+  if (!el) return;
+  el.textContent = text;
+  el.style.color = isError ? 'var(--lrc-朱砂-500, #b23a2f)' : 'var(--lrc-墨韵-500)';
+}
+
+async function maintGet(path, timeoutMs = 180000) {
+  try {
+    const res = await fetchWithTimeout(API_BASE + path, {}, timeoutMs);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    return data;
+  } catch (e) {
+    throw new Error(e && e.message ? e.message : String(e));
+  }
+}
+
+async function maintPost(path, body, timeoutMs = 180000) {
+  try {
+    const res = await fetchWithTimeout(API_BASE + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }, timeoutMs);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+    return data;
+  } catch (e) {
+    throw new Error(e && e.message ? e.message : String(e));
+  }
+}
+
+/** 批量操作前强制全量备份；失败则阻断操作。 */
+async function maintBackup() {
+  try {
+    const data = await maintPost('/v1/backup', { mode: 'full' }, 300000);
+    if (data.success === false) throw new Error(data.error || '备份失败');
+    return true;
+  } catch (e) {
+    throw new Error('备份失败，已阻断批量操作：' + (e && e.message ? e.message : String(e)));
+  }
+}
+
+async function loadMaintenancePage() {
+  try {
+    await Promise.all([
+      loadMaintenanceOverview(),
+      loadMaintenanceRegulator(),
+      loadMaintenanceVersions(),
+    ]);
+    bindMaintenanceActions();
+  } catch (e) {
+    maintSet('maint-project-result', '维护页加载失败：' + e.message, true);
+  }
+}
+
+async function loadMaintenanceOverview() {
+  try {
+    const data = await maintGet('/v1/memories/stats', 60000);
+    const select = maintEl('maint-project-select');
+    if (select) {
+      const entries = Object.entries(data.by_project || {})
+        .filter(([project, count]) => project && project !== '_global_' && Number(count) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1]));
+      select.innerHTML = '';
+      if (entries.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '没有可维护的项目';
+        select.appendChild(opt);
+      } else {
+        for (const [project, count] of entries) {
+          const opt = document.createElement('option');
+          opt.value = project;
+          opt.textContent = `${getProjectDisplayName(project)}（${num(count)} 条）`;
+          select.appendChild(opt);
+        }
+      }
+    }
+    const rl = data.record_layer || {};
+    const total = Number(rl.total || 0);
+    const pct = (value) => (total > 0 ? ((Number(value || 0) / total) * 100).toFixed(1) : '0.0');
+    const coverage = maintEl('maint-coverage');
+    if (coverage) {
+      coverage.innerHTML =
+        `event 覆盖 <b>${pct(rl.with_event)}%</b>（${num(rl.with_event || 0)}/${num(total)}） · ` +
+        `entity 覆盖 <b>${pct(rl.with_entity)}%</b>（${num(rl.with_entity || 0)}/${num(total)}） · ` +
+        `event 簇 ${num(rl.event_clusters || 0)} · experience ${num(rl.experience || 0)}`;
+    }
+  } catch (e) {
+    maintSet('maint-project-result', '读取项目/覆盖率失败：' + e.message, true);
+  }
+}
+
+async function loadMaintenanceRegulator() {
+  try {
+    const data = await maintGet('/v1/health/regulator', 30000);
+    const state = data.state || {};
+    const mode = state.is_frozen ? 'frozen'
+      : (state.is_drifting ? 'drifting'
+        : (state.is_oscillating ? 'oscillating' : 'healthy'));
+    const label = {
+      frozen: '已冻结',
+      drifting: '漂移',
+      oscillating: '振荡',
+      healthy: '正常',
+    }[mode] || mode;
+    const el = maintEl('maint-regulator');
+    if (el) {
+      el.innerHTML =
+        `状态：<b>${htmlescape(label)}</b> · 连续无效 ${num(state.consecutive_ineffective || 0)}/${num(state.freeze_threshold || 0)}` +
+        ` · 步长 ${Number(state.step_multiplier || 1).toFixed(2)} · 耦合 ${Number(state.coupling_score || 0).toFixed(3)}` +
+        `<br><span class="text-dim">${htmlescape(data.reason || '')}</span>`;
+    }
+  } catch (e) {
+    maintSet('maint-regulator', '读取调节器状态失败：' + e.message, true);
+  }
+}
+
+async function loadMaintenanceVersions() {
+  try {
+    const data = await maintGet('/v1/health/cli', 30000);
+    const el = maintEl('maint-version');
+    if (!el) return;
+    const consistent = data.consistent === true;
+    const color = consistent ? 'var(--lrc-苔绿-600, #2f6f4e)' : 'var(--lrc-朱砂-500, #b23a2f)';
+    const cli = data.cli_version || '未找到';
+    el.innerHTML =
+      `daemon <b>${htmlescape(data.daemon_version || '?')}</b> · ` +
+      `CLI <b style="color:${color};">${htmlescape(cli)}</b> · ` +
+      `<b style="color:${color};">${consistent ? '一致' : '不一致'}</b>` +
+      (data.error ? `<br><span class="text-dim">${htmlescape(data.error)}</span>` : '') +
+      (data.cli_path ? `<br><span class="text-dim">${htmlescape(data.cli_path)}</span>` : '');
+  } catch (e) {
+    maintSet('maint-version', '版本检查失败：' + e.message, true);
+  }
+}
+
+function renderMaintenanceDuplicates(data) {
+  const groups = Array.isArray(data.groups) ? data.groups : [];
+  _maintDupGroups = groups;
+  const ids = groups.reduce((sum, group) => sum + (group.memory_ids || []).length, 0);
+  maintSet(
+    'maint-dups-result',
+    groups.length === 0
+      ? '未发现近重复记忆。'
+      : `发现 ${groups.length} 组近重复，共 ${ids} 条${data.truncated ? '（结果已截断）' : ''}。`
+  );
+  const list = maintEl('maint-dups-list');
+  if (!list) return;
+  list.innerHTML = groups.slice(0, 5).map((group, index) => {
+    const previews = (group.contents || [])
+      .slice(0, 3)
+      .map((content) => `<li>${htmlescape(content)}</li>`)
+      .join('');
+    return `<details style="margin-top:6px;">` +
+      `<summary style="cursor:pointer;color:var(--lrc-墨韵-600);">` +
+      `组 ${index + 1} · ${group.memory_ids.length} 条 · 相似度 ${Number(group.similarity || 0).toFixed(3)}` +
+      `</summary><ul style="margin:6px 0 0 18px;color:var(--lrc-墨韵-500);font-size:12px;">${previews}</ul></details>`;
+  }).join('');
+}
+
+async function loadMaintenanceDuplicates() {
+  try {
+    maintSet('maint-dups-result', '正在检测近重复（可能需要 10~20 秒）…');
+    const data = await maintGet('/v1/memories/duplicates?threshold=0.85&limit=50');
+    renderMaintenanceDuplicates(data);
+  } catch (e) {
+    maintSet('maint-dups-result', '检测失败：' + e.message, true);
+  }
+}
+
+async function runProjectBatch(mode) {
+  const select = maintEl('maint-project-select');
+  const project = select ? select.value : '';
+  if (!project) {
+    maintSet('maint-project-result', '请先选择一个项目。', true);
+    return;
+  }
+  let done = 0;
+  try {
+    maintSet('maint-project-result', '正在备份（全量）…');
+    await maintBackup();
+    maintSet('maint-project-result', '正在预览…');
+    const dry = await maintPost(
+      '/v1/memories/archive-by-project',
+      { project, dry_run: true },
+      120000
+    );
+    const matched = Number(dry.matched || 0);
+    if (matched === 0) {
+      maintSet('maint-project-result', '该项目没有可处理的记忆。');
+      return;
+    }
+    if (mode === 'delete') {
+      const typed = await showPrompt(
+        `将永久删除项目「${project}」的 ${matched} 条记忆，不可恢复。\n请输入项目名确认：`,
+        '永久删除确认',
+        ''
+      );
+      if (typed !== project) {
+        maintSet('maint-project-result', '项目名不一致，已取消。');
+        return;
+      }
+    } else {
+      const ok = await showConfirm(
+        `将归档项目「${project}」的 ${matched} 条记忆（可恢复）。确定继续？`,
+        '按项目归档'
+      );
+      if (!ok) {
+        maintSet('maint-project-result', '已取消。');
+        return;
+      }
+    }
+    const path = mode === 'delete'
+      ? '/v1/memories/delete-by-project'
+      : '/v1/memories/archive-by-project';
+    for (let i = 0; i < 100; i++) {
+      const chunk = Math.min(500, matched - done);
+      if (chunk <= 0) break;
+      const body = { project, limit: chunk, dry_run: false };
+      if (mode === 'delete') body.confirm_project = project;
+      const res = await maintPost(path, body, 180000);
+      const n = Number(res.archived || 0);
+      done += n;
+      maintSet('maint-project-result', `正在处理… 已完成 ${done}/${matched}`);
+      if (n === 0 || n < chunk) break;
+    }
+    const remaining = matched > done
+      ? `（仍有 ${matched - done} 条未处理，请再次执行）`
+      : '';
+    maintSet(
+      'maint-project-result',
+      (mode === 'delete'
+        ? `已永久删除 ${done} 条项目「${project}」的记忆。`
+        : `已归档 ${done} 条项目「${project}」的记忆。`) + remaining
+    );
+    showToast(
+      mode === 'delete' ? `已永久删除 ${done} 条记忆` : `已归档 ${done} 条记忆`,
+      'success',
+      4000
+    );
+    await loadMaintenanceOverview();
+  } catch (e) {
+    maintSet('maint-project-result', `操作失败（已完成 ${done} 条）：` + e.message, true);
+  }
+}
+
+async function runDuplicateBatch(action) {
+  const merge = action === 'merge';
+  let done = 0;
+  try {
+    maintSet('maint-dups-result', '正在备份（全量）…');
+    await maintBackup();
+    maintSet('maint-dups-result', '正在预览…');
+    const path = merge ? '/v1/memories/merge-duplicates' : '/v1/memories/archive-duplicates';
+    const dry = await maintPost(path, { threshold: 0.85, dry_run: true }, 180000);
+    const planned = merge
+      ? Number(dry.planned || 0)
+      : Number((dry.memory_ids || []).length);
+    if (planned === 0) {
+      maintSet('maint-dups-result', '没有需要处理的重复副本。');
+      return;
+    }
+    const ok = await showConfirm(
+      merge
+        ? `将合并 ${planned} 条近重复副本（每组保留一条，合并标签/实体/来源，不重写正文）。确定继续？`
+        : `将归档 ${planned} 条近重复副本（每组保留一条，可恢复）。确定继续？`,
+      merge ? '合并重复记忆' : '归档重复副本'
+    );
+    if (!ok) {
+      maintSet('maint-dups-result', '已取消。');
+      return;
+    }
+    const res = await maintPost(path, { threshold: 0.85 }, 300000);
+    done = merge ? Number(res.merged || 0) : Number(res.archived || 0);
+    maintSet(
+      'maint-dups-result',
+      merge
+        ? `已合并 ${done} 条副本（元数据并入保留项）。`
+        : `已归档 ${done} 条副本。`
+    );
+    showToast(merge ? `已合并 ${done} 条副本` : `已归档 ${done} 条副本`, 'success', 4000);
+    await loadMaintenanceOverview();
+    await loadMaintenanceDuplicates();
+  } catch (e) {
+    maintSet('maint-dups-result', `操作失败（已完成 ${done} 条）：` + e.message, true);
+  }
+}
+
+async function runLegacyBatch(execute) {
+  try {
+    if (execute) {
+      maintSet('maint-legacy-result', '正在备份（全量）…');
+      await maintBackup();
+    }
+    maintSet('maint-legacy-result', '正在预览…');
+    const dry = await maintPost(
+      '/v1/memories/archive-legacy-synthesis',
+      { dry_run: true },
+      120000
+    );
+    const matched = Number(dry.matched || 0);
+    if (matched === 0) {
+      maintSet('maint-legacy-result', '没有旧格式合成空壳。');
+      return;
+    }
+    if (!execute) {
+      maintSet('maint-legacy-result', `将归档 ${matched} 条旧格式合成空壳（dry-run，未执行）。`);
+      return;
+    }
+    const ok = await showConfirm(
+      `将归档 ${matched} 条旧格式合成空壳（可恢复）。确定继续？`,
+      '归档旧合成空壳'
+    );
+    if (!ok) {
+      maintSet('maint-legacy-result', '已取消。');
+      return;
+    }
+    const res = await maintPost(
+      '/v1/memories/archive-legacy-synthesis',
+      { dry_run: false },
+      300000
+    );
+    const archived = Number(res.archived || 0);
+    maintSet('maint-legacy-result', `已归档 ${archived} 条旧格式合成空壳。`);
+    showToast(`已归档 ${archived} 条旧合成空壳`, 'success', 4000);
+    await loadMaintenanceOverview();
+  } catch (e) {
+    maintSet('maint-legacy-result', '操作失败：' + e.message, true);
+  }
+}
+
+async function loadAnnotationCandidates() {
+  try {
+    maintSet('maint-ann-status', '正在读取候选…');
+    const data = await maintGet(
+      '/v1/memories/annotation-candidates?min_importance=7&limit=20',
+      60000
+    );
+    const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+    _maintAnnCandidates = candidates;
+    const list = maintEl('maint-ann-list');
+    if (!list) return;
+    if (candidates.length === 0) {
+      list.innerHTML = '<div class="text-sm text-dim">暂无高价值缺项记忆。</div>';
+      maintSet('maint-ann-status', '');
+      return;
+    }
+    list.innerHTML = candidates.map((candidate, index) => {
+      const missing = [];
+      if (!candidate.has_event) missing.push('event');
+      if (!candidate.has_entities) missing.push('entity');
+      return `<div style="padding:8px 0;border-bottom:1px dashed var(--lrc-墨韵-200);">` +
+        `<div class="text-sm" style="color:var(--lrc-墨韵-700);">${htmlescape(candidate.content)}</div>` +
+        `<div class="text-sm text-dim" style="margin-top:4px;">` +
+        `${htmlescape(candidate.memory_type)} · 重要性 ${candidate.importance} · ` +
+        `缺 ${missing.join('/')} · ${htmlescape(candidate.project || '_global_')}</div>` +
+        `<button class="btn btn-outline btn-sm" style="margin-top:6px;" data-ann-index="${index}" type="button">补全</button>` +
+        `</div>`;
+    }).join('');
+    list.querySelectorAll('button[data-ann-index]').forEach((button) => {
+      button.onclick = () => {
+        const candidate = _maintAnnCandidates[Number(button.dataset.annIndex)];
+        if (candidate) openAnnotationEditor(candidate);
+      };
+    });
+    maintSet('maint-ann-status', `共 ${candidates.length} 条候选（按重要性排序）。`);
+  } catch (e) {
+    maintSet('maint-ann-status', '读取候选失败：' + e.message, true);
+  }
+}
+
+function openAnnotationEditor(candidate) {
+  _maintAnnotateId = candidate.id;
+  const editor = maintEl('maint-ann-editor');
+  const target = maintEl('maint-ann-target');
+  const eventInput = maintEl('maint-ann-event');
+  const entitiesInput = maintEl('maint-ann-entities');
+  if (target) target.textContent = candidate.id;
+  if (eventInput) {
+    if (candidate.has_event) {
+      // 已有 event_id 时不得隐式覆盖：留空表示只补实体。
+      eventInput.value = '';
+      eventInput.placeholder = '已有 event_id；留空则不修改';
+    } else {
+      const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      eventInput.value = candidate.project
+        ? `${candidate.project}-${today}`
+        : `event-${today}`;
+      eventInput.placeholder = 'event_id（可选）';
+    }
+  }
+  if (entitiesInput) entitiesInput.value = '';
+  if (editor) editor.style.display = 'block';
+  maintSet('maint-ann-result', '');
+}
+
+async function saveAnnotation() {
+  if (!_maintAnnotateId) return;
+  try {
+    const eventId = (maintEl('maint-ann-event')?.value || '').trim();
+    const rawEntities = (maintEl('maint-ann-entities')?.value || '').trim();
+    const entities = rawEntities
+      ? rawEntities.split(/[,，;；]/).map((item) => {
+        const [name, kind] = item.split(':');
+        return { name: (name || '').trim(), kind: (kind || 'thing').trim() };
+      }).filter((entity) => entity.name)
+      : [];
+    if (!eventId && entities.length === 0) {
+      maintSet('maint-ann-result', '至少填写 event_id 或一个实体。', true);
+      return;
+    }
+    const body = { id: _maintAnnotateId };
+    if (eventId) body.event_id = eventId;
+    if (entities.length) body.entities = entities;
+    await maintPost('/v1/memories/annotate', body, 60000);
+    maintSet('maint-ann-result', '已补全。');
+    const editor = maintEl('maint-ann-editor');
+    if (editor) editor.style.display = 'none';
+    _maintAnnotateId = null;
+    await loadAnnotationCandidates();
+    await loadMaintenanceOverview();
+  } catch (e) {
+    maintSet('maint-ann-result', '补全失败：' + e.message, true);
+  }
+}
+
+async function runRegulatorAction(full) {
+  try {
+    const ok = await showConfirm(
+      full
+        ? '完整重置会清空冻结、漂移、振荡、步长与耦合状态，但不会修复根因；若指标仍异常，调节器可能再次冻结。确定继续？'
+        : '解冻只会解除冻结状态，保留漂移/振荡/步长。确定继续？',
+      full ? '完整重置调节器' : '解冻调节器'
+    );
+    if (!ok) return;
+    const data = await maintPost(
+      full ? '/v1/regulator/reset' : '/v1/regulator/unfreeze',
+      {},
+      30000
+    );
+    maintSet('maint-reg-result', data.message || '操作完成。');
+    await loadMaintenanceRegulator();
+  } catch (e) {
+    maintSet('maint-reg-result', '操作失败：' + e.message, true);
+  }
+}
+
+function bindMaintenanceActions() {
+  const bind = (id, handler) => {
+    const el = maintEl(id);
+    if (el && !el.dataset.bound) {
+      el.dataset.bound = '1';
+      el.onclick = handler;
+    }
+  };
+  bind('maint-project-preview', async () => {
+    const select = maintEl('maint-project-select');
+    const project = select ? select.value : '';
+    if (!project) {
+      maintSet('maint-project-result', '请先选择一个项目。', true);
+      return;
+    }
+    try {
+      maintSet('maint-project-result', '正在预览…');
+      const dry = await maintPost(
+        '/v1/memories/archive-by-project',
+        { project, dry_run: true },
+        120000
+      );
+      maintSet(
+        'maint-project-result',
+        `将归档 ${Number(dry.matched || 0)} 条项目「${project}」的记忆（dry-run，未执行）。`
+      );
+    } catch (e) {
+      maintSet('maint-project-result', '预览失败：' + e.message, true);
+    }
+  });
+  bind('maint-project-archive', () => runProjectBatch('archive'));
+  bind('maint-project-delete', () => runProjectBatch('delete'));
+  bind('maint-dups-check', () => loadMaintenanceDuplicates());
+  bind('maint-dups-archive', () => runDuplicateBatch('archive'));
+  bind('maint-dups-merge', () => runDuplicateBatch('merge'));
+  bind('maint-legacy-preview', () => runLegacyBatch(false));
+  bind('maint-legacy-archive', () => runLegacyBatch(true));
+  bind('maint-ann-refresh', () => loadAnnotationCandidates());
+  bind('maint-ann-save', () => saveAnnotation());
+  bind('maint-ann-cancel', () => {
+    const editor = maintEl('maint-ann-editor');
+    if (editor) editor.style.display = 'none';
+    _maintAnnotateId = null;
+  });
+  bind('maint-reg-unfreeze', () => runRegulatorAction(false));
+  bind('maint-reg-reset', () => runRegulatorAction(true));
+  bind('maint-version-refresh', () => loadMaintenanceVersions());
 }
 
 /**
@@ -11574,7 +12318,9 @@ const TAB_LOADERS = {
   'association-center': () => { initAssociationCenter(); loadAssociationCenterObservation(); loadAssociationRecords(); },
   // v0.9.0 修复：同时加载浮动窗口 + 系统状态页卡片（此前卡片 -- 占位符无渲染）
   'system-status': () => { loadSysStatusFloat(); return loadSystemStatusPage(); },
-  'project-switch': () => loadProjectInfo()
+  'project-switch': () => loadProjectInfo(),
+  // v0.11.7：记忆库维护页（六张卡：项目/重复/旧合成/联想/调节器/版本）
+  'maintenance': () => loadMaintenancePage()
 };
 
 // v0.8.23 S1-UX-03 修复：标签页切换滚动位置保存/恢复

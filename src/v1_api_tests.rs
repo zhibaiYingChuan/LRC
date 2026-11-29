@@ -8629,6 +8629,493 @@ mod context_endpoints_tests {
         let _ = std::fs::remove_dir_all(&mt_dir);
     }
 
+    /// v0.11.7：按项目归档——dry_run 不改库、参数校验 400、真实归档只动目标项目；
+    /// 多租户域 403。
+    #[tokio::test]
+    async fn archive_by_project_endpoint_dry_run_then_archives() {
+        let dir = temp_dir("ctx_archive_project");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        for (content, project) in [
+            ("基准测试会话：采用方案甲并保留回滚点", "lme_test"),
+            ("部署脚本改用 SSH 密钥登录生产机", "lme_test"),
+            ("数据库连接池上限设为 CPU 核数的两倍", "lme_test"),
+            ("正式项目的重要决策：保留", "keep"),
+        ] {
+            let (status, body) = post_json(
+                app.clone(),
+                "/memories/remember",
+                serde_json::json!({
+                    "content": content,
+                    "memory_type": "fact",
+                    "project": project,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let (status, dry) = post_json(
+            app.clone(),
+            "/memories/archive-by-project",
+            serde_json::json!({ "project": "lme_test", "dry_run": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dry}");
+        assert_eq!(dry["matched"], 3, "{dry}");
+        assert_eq!(dry["archived"], 0, "dry-run 不得归档: {dry}");
+        let (_, list) = post_json(app.clone(), "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 4, "dry-run 后应仍有 4 条: {list}");
+
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "project": "   " }),
+            serde_json::json!({ "project": 123 }),
+            serde_json::json!({ "project": "lme_test", "limit": "10" }),
+            serde_json::json!({ "project": "lme_test", "dry_run": "true" }),
+        ] {
+            let (status, invalid) =
+                post_json(app.clone(), "/memories/archive-by-project", bad.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "应拒绝非法参数 {bad}: {invalid}"
+            );
+        }
+        let (_, still) = post_json(app.clone(), "/memories/list", serde_json::json!({})).await;
+        assert_eq!(still["total"], 4, "非法参数不得改动库: {still}");
+
+        let (status, done) = post_json(
+            app.clone(),
+            "/memories/archive-by-project",
+            serde_json::json!({ "project": "lme_test" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["archived"], 3, "{done}");
+        let (_, list) = post_json(app, "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 1, "只应保留其他项目: {list}");
+
+        let mt_dir = temp_dir("ctx_archive_project_mt");
+        let mt_app = make_app(
+            mt_dir.to_str().unwrap(),
+            crate::privacy::TrustMode::MultiTenant,
+        );
+        let (status, denied) = post_json(
+            mt_app,
+            "/memories/archive-by-project",
+            serde_json::json!({ "project": "lme_test" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&mt_dir);
+    }
+
+    /// v0.11.7：归档近重复——dry_run 只预览，真实归档每组保留一条。
+    #[tokio::test]
+    async fn archive_duplicates_endpoint_dry_run_then_archives() {
+        let dir = temp_dir("ctx_archive_dups");
+        let dir_str = dir.to_str().unwrap().to_string();
+        // 写入去重默认阈值 0.5，会把同文合并；本用例需要保留近重复样本。
+        let shared = Arc::new(RwLock::new(
+            new_statistical_store(&dir_str).with_similarity_threshold(0.99),
+        ));
+        let manager: Arc<Mutex<Box<dyn IndexedCodebase>>> =
+            Arc::new(Mutex::new(Box::new(NoopCodebase)));
+        let llm_api = Arc::new(RwLock::new(crate::LlmApiConfig::default()));
+        let llm_ready = Arc::new(AtomicBool::new(false));
+        let app = build_v1_router_with_trust(
+            shared,
+            manager,
+            llm_api,
+            llm_ready,
+            false,
+            crate::privacy::TrustMode::LocalTrusted,
+        );
+
+        let base = "LRC 检索接口使用三路融合：关键词、深度语义与向量召回";
+        // 末尾标点不同 ⇒ 词集 Jaccard 略低于 0.99（不会被写入去重合并），
+        // 但字符二元组 Jaccard 仍 ≥ 0.85（应被判为近重复）。
+        for (content, importance) in [(format!("{base}。"), 2), (base.to_string(), 9)] {
+            let (status, body) = post_json(
+                app.clone(),
+                "/memories/remember",
+                serde_json::json!({
+                    "content": content,
+                    "memory_type": "fact",
+                    "importance": importance,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, body) = post_json(
+            app.clone(),
+            "/memories/remember",
+            serde_json::json!({
+                "content": "完全不同的记忆：部署脚本使用 SSH 密钥",
+                "memory_type": "fact",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, dry) = post_json(
+            app.clone(),
+            "/memories/archive-duplicates",
+            serde_json::json!({ "threshold": 0.85, "dry_run": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dry}");
+        assert_eq!(dry["matched"], 1, "{dry}");
+        assert_eq!(dry["archived"], 0, "dry-run 不得归档: {dry}");
+        let (_, list) = post_json(app.clone(), "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 3, "dry-run 后应仍有 3 条: {list}");
+
+        for bad in [
+            serde_json::json!({ "threshold": "0.9" }),
+            serde_json::json!({ "threshold": 0.4 }),
+            serde_json::json!({ "threshold": 1.5 }),
+            serde_json::json!({ "project": 123 }),
+            serde_json::json!({ "project": "_global_" }),
+            serde_json::json!({ "include_synthesis": "maybe" }),
+            serde_json::json!({ "max_groups": -1 }),
+            serde_json::json!({ "dry_run": "true" }),
+        ] {
+            let (status, invalid) =
+                post_json(app.clone(), "/memories/archive-duplicates", bad.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "应拒绝非法参数 {bad}: {invalid}"
+            );
+        }
+
+        let (status, done) = post_json(
+            app.clone(),
+            "/memories/archive-duplicates",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["archived"], 1, "{done}");
+        let (_, list) = post_json(app, "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 2, "应保留高重要性副本与无关记忆: {list}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v0.11.7：按项目删除——必须 confirm_project，dry-run 不改库，删除后不可恢复。
+    #[tokio::test]
+    async fn delete_by_project_endpoint_requires_confirm_and_is_permanent() {
+        let dir = temp_dir("ctx_delete_project");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+        for (content, project) in [
+            ("删除测试一：采用方案甲并保留回滚点", "del_api"),
+            ("删除测试二：部署脚本改用 SSH 密钥", "del_api"),
+            ("保留项目：数据库连接池上限", "keep_api"),
+        ] {
+            let (status, body) = post_json(
+                app.clone(),
+                "/memories/remember",
+                serde_json::json!({
+                    "content": content,
+                    "memory_type": "fact",
+                    "project": project,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let (status, dry) = post_json(
+            app.clone(),
+            "/memories/delete-by-project",
+            serde_json::json!({ "project": "del_api", "dry_run": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dry}");
+        assert_eq!(dry["matched"], 2, "{dry}");
+        assert_eq!(dry["archived"], 0, "dry-run 不得删除: {dry}");
+        let (_, list) = post_json(app.clone(), "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 3);
+
+        for bad in [
+            serde_json::json!({ "project": "del_api" }),
+            serde_json::json!({ "project": "del_api", "confirm_project": "wrong" }),
+            serde_json::json!({ "project": "", "confirm_project": "" }),
+        ] {
+            let (status, invalid) =
+                post_json(app.clone(), "/memories/delete-by-project", bad.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "应拒绝非法参数 {bad}: {invalid}"
+            );
+        }
+        let (_, still) = post_json(app.clone(), "/memories/list", serde_json::json!({})).await;
+        assert_eq!(still["total"], 3, "非法参数不得删除: {still}");
+
+        let (status, done) = post_json(
+            app.clone(),
+            "/memories/delete-by-project",
+            serde_json::json!({ "project": "del_api", "confirm_project": "del_api" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["archived"], 2, "{done}");
+        let (_, list) = post_json(app, "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 1, "只应保留其他项目: {list}");
+
+        let mt_dir = temp_dir("ctx_delete_project_mt");
+        let mt_app = make_app(
+            mt_dir.to_str().unwrap(),
+            crate::privacy::TrustMode::MultiTenant,
+        );
+        let (status, denied) = post_json(
+            mt_app,
+            "/memories/delete-by-project",
+            serde_json::json!({ "project": "del_api", "confirm_project": "del_api" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&mt_dir);
+    }
+
+    /// v0.11.7：重复合并——dry-run 只预览，真实合并后保留项吸收 tags/event_id。
+    #[tokio::test]
+    async fn merge_duplicates_endpoint_dry_run_then_merges() {
+        let dir = temp_dir("ctx_merge_dups");
+        let dir_str = dir.to_str().unwrap().to_string();
+        // 写入去重默认阈值 0.5，会把同文合并；本用例需要保留近重复样本。
+        let shared = Arc::new(RwLock::new(
+            new_statistical_store(&dir_str).with_similarity_threshold(0.99),
+        ));
+        let manager: Arc<Mutex<Box<dyn IndexedCodebase>>> =
+            Arc::new(Mutex::new(Box::new(NoopCodebase)));
+        let llm_api = Arc::new(RwLock::new(crate::LlmApiConfig::default()));
+        let llm_ready = Arc::new(AtomicBool::new(false));
+        let app = build_v1_router_with_trust(
+            shared,
+            manager,
+            llm_api,
+            llm_ready,
+            false,
+            crate::privacy::TrustMode::LocalTrusted,
+        );
+
+        let base = "LRC 合并端点测试：检索接口使用三路融合";
+        for (content, importance, tags, event_id) in [
+            (format!("{base}。"), 2, vec!["low-tag"], None),
+            (base.to_string(), 9, vec!["high-tag"], None),
+            (
+                format!("{base}？"),
+                5,
+                vec!["mid-tag"],
+                Some("event-merge-api"),
+            ),
+        ] {
+            let (status, body) = post_json(
+                app.clone(),
+                "/memories/remember",
+                serde_json::json!({
+                    "content": content,
+                    "memory_type": "fact",
+                    "importance": importance,
+                    "tags": tags,
+                    "event_id": event_id,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let (status, dry) = post_json(
+            app.clone(),
+            "/memories/merge-duplicates",
+            serde_json::json!({ "dry_run": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{dry}");
+        assert_eq!(dry["planned"], 2, "{dry}");
+        assert_eq!(dry["merged"], 0, "dry-run 不得归档: {dry}");
+        let (_, list) = post_json(app.clone(), "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 3);
+
+        let (status, done) = post_json(
+            app.clone(),
+            "/memories/merge-duplicates",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["merged"], 2, "{done}");
+        let (_, list) = post_json(app, "/memories/list", serde_json::json!({})).await;
+        assert_eq!(list["total"], 1, "应只剩保留项: {list}");
+        let keeper = &list["memories"][0];
+        assert_eq!(keeper["importance"], 9, "{keeper}");
+        let tags = keeper["tags"].as_array().expect("tags");
+        assert!(tags.iter().any(|t| t == "low-tag"), "{keeper}");
+        assert!(tags.iter().any(|t| t == "high-tag"), "{keeper}");
+        assert_eq!(keeper["event_id"], "event-merge-api", "{keeper}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v0.11.7：联想候选 + 补全——只改 event/entity，不改正文；非法参数 400。
+    #[tokio::test]
+    async fn annotation_candidates_and_annotate_endpoint() {
+        let dir = temp_dir("ctx_annotate");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        let (status, body) = post_json(
+            app.clone(),
+            "/memories/remember",
+            serde_json::json!({
+                "content": "重要决策：采用方案乙并保留回滚点",
+                "memory_type": "decision",
+                "importance": 9,
+                "project": "ann_api",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, list) = post_json(app.clone(), "/memories/list", serde_json::json!({})).await;
+        let id = list["memories"][0]["id"].as_str().expect("id").to_string();
+
+        let (status, cand) = get_json(
+            app.clone(),
+            "/memories/annotation-candidates?min_importance=7&project=ann_api",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cand}");
+        assert_eq!(cand["total"], 1, "{cand}");
+
+        let (status, ann) = post_json(
+            app.clone(),
+            "/memories/annotate",
+            serde_json::json!({
+                "id": id,
+                "event_id": "task-ann-api",
+                "entities": [
+                    {"name": "小美", "kind": "person"},
+                    {"name": "西湖", "kind": "place"}
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ann}");
+        assert_eq!(ann["memory"]["content"], "重要决策：采用方案乙并保留回滚点");
+        assert_eq!(ann["memory"]["event_id"], "task-ann-api", "{ann}");
+        assert_eq!(
+            ann["memory"]["entities"]
+                .as_array()
+                .expect("entities")
+                .len(),
+            2,
+            "{ann}"
+        );
+
+        let (_, cand2) = get_json(
+            app.clone(),
+            "/memories/annotation-candidates?min_importance=7&project=ann_api",
+        )
+        .await;
+        assert_eq!(cand2["total"], 0, "已补全的记忆不应再出现在候选: {cand2}");
+
+        for bad in [
+            serde_json::json!({ "id": id }),
+            serde_json::json!({ "id": id, "entities": "not-an-array" }),
+            serde_json::json!({ "id": "", "event_id": "x" }),
+        ] {
+            let (status, invalid) = post_json(app.clone(), "/memories/annotate", bad.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "应拒绝非法参数 {bad}: {invalid}"
+            );
+        }
+
+        let mt_dir = temp_dir("ctx_annotate_mt");
+        let mt_app = make_app(
+            mt_dir.to_str().unwrap(),
+            crate::privacy::TrustMode::MultiTenant,
+        );
+        let (status, denied) =
+            get_json(mt_app, "/memories/annotation-candidates?min_importance=7").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&mt_dir);
+    }
+
+    /// v0.11.7：调节器状态与完整重置端点。
+    #[tokio::test]
+    async fn regulator_state_and_reset_endpoint() {
+        let dir = temp_dir("ctx_regulator_reset");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        let (status, state) = get_json(app.clone(), "/health/regulator").await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        assert!(state["state"].is_object(), "{state}");
+        assert!(state["reason"].is_string(), "{state}");
+
+        let (status, reset) = post_json(app, "/regulator/reset", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{reset}");
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(reset["state"]["is_frozen"], false, "{reset}");
+        assert_eq!(reset["state"]["step_multiplier"], 1.0, "{reset}");
+
+        let mt_dir = temp_dir("ctx_regulator_reset_mt");
+        let mt_app = make_app(
+            mt_dir.to_str().unwrap(),
+            crate::privacy::TrustMode::MultiTenant,
+        );
+        let (status, denied) = get_json(mt_app.clone(), "/health/regulator").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        let (status, denied) =
+            post_json(mt_app.clone(), "/regulator/reset", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        let (status, denied) =
+            post_json(mt_app, "/regulator/unfreeze", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&mt_dir);
+    }
+
+    /// v0.11.7：CLI/daemon 版本检查端点必须返回固定结构。
+    #[tokio::test]
+    async fn health_cli_endpoint_reports_versions() {
+        let dir = temp_dir("ctx_health_cli");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+        let (status, info) = get_json(app, "/health/cli").await;
+        assert_eq!(status, StatusCode::OK, "{info}");
+        assert_eq!(info["daemon_version"], env!("CARGO_PKG_VERSION"), "{info}");
+        assert!(info["consistent"].is_boolean(), "{info}");
+        assert!(info.get("cli_version").is_some(), "{info}");
+
+        let mt_dir = temp_dir("ctx_health_cli_mt");
+        let mt_app = make_app(
+            mt_dir.to_str().unwrap(),
+            crate::privacy::TrustMode::MultiTenant,
+        );
+        let (status, denied) = get_json(mt_app, "/health/cli").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&mt_dir);
+    }
+
     /// v0.11.1 数据治理：归档旧格式合成空壳端点——dry-run 不写、非法参数 400、
     /// 只命中旧格式，多租户域禁止。
     #[tokio::test]

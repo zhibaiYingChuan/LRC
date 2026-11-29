@@ -215,9 +215,12 @@ fn print_usage() {
   lrc reclassify [选项]              全库重编码（默认异步启动）
                                      --progress 查看进度 / --cancel 取消
                                      --resume 从上次进度点续跑
-  lrc archive [--auto-summary | --legacy-synthesis]
+  lrc archive [--auto-summary | --legacy-synthesis | --project <P> | --duplicates]
                                      归档过期记忆；--auto-summary 按标签批量归档；
-                                     --legacy-synthesis 归档旧格式合成空壳（可恢复）
+                                     --legacy-synthesis 归档旧格式合成空壳；
+                                     --project 按项目归档（--delete 永久删除）；
+                                     --duplicates 归档近重复副本（--merge 合并元数据）
+                                     （均支持 --dry-run；归档可恢复）
   lrc unarchive <memory_id> [--ttl-days N]
                                      从归档恢复一条记忆（从现在重新计时；
                                      --ttl-days 0 表示永不过期，上限 36500）
@@ -261,6 +264,19 @@ list 选项:
   --limit <N>         返回条数，默认 20
   --project <P>       项目过滤
   --include-expired   包含已过期记忆（默认隐藏）
+
+archive 选项:
+  --project <P>       按项目归档（与 --duplicates 同用时可限定检测范围）
+  --delete            与 --project 同用：永久删除（不可恢复）
+  --confirm-project <P>  删除确认，必须与 --project 逐字一致
+  --duplicates        归档近重复记忆的多余副本（每组保留一条）
+  --merge             与 --duplicates 同用：合并标签/实体/来源，而非只归档
+  --threshold <F>     近重复阈值 0.5~1.0，默认 0.85
+  --include-synthesis 近重复检测包含派生合成记忆
+  --max-groups <N>    近重复最多处理组数，默认 50
+  --older-than-days <N>  只归档早于 N 天的记忆
+  --limit <N>         最多处理条数（0=不限）
+  --dry-run           只预览，不执行
 
 环境变量:
   LRC_BASE            daemon 地址
@@ -2448,16 +2464,82 @@ fn cmd_backup(args: &[String]) -> Result<u8, CliError> {
     Ok(if success { EXIT_OK } else { EXIT_ERROR })
 }
 
+/// 解析 `--older-than-days`（批量归档共用）。
+fn parse_older_than_days(parsed: &Parsed) -> Result<Option<u64>, CliError> {
+    match parsed.value("older-than-days") {
+        Some(raw) => Ok(Some(raw.parse::<u64>().map_err(|_| {
+            CliError::Arg(format!("--older-than-days 需要非负整数，收到 `{raw}`"))
+        })?)),
+        None => Ok(None),
+    }
+}
+
 fn cmd_archive(args: &[String]) -> Result<u8, CliError> {
     let parsed = parse_args(args)?;
     if parsed.flag("help") {
         print_usage();
         return Ok(EXIT_OK);
     }
-    // 两种批量归档模式互斥。放在连接 daemon 之前：参数错误不应先等健康探测。
-    if parsed.flag("legacy-synthesis") && parsed.flag("auto-summary") {
+    // 批量归档模式互斥。放在连接 daemon 之前：参数错误不应先等健康探测。
+    // `--project` 单独出现表示按项目归档；与 `--duplicates` 同用表示限定检测范围。
+    let exclusive_modes = [
+        ("--legacy-synthesis", parsed.flag("legacy-synthesis")),
+        ("--auto-summary", parsed.flag("auto-summary")),
+        ("--duplicates", parsed.flag("duplicates")),
+        (
+            "--project（按项目归档）",
+            parsed.value("project").is_some() && !parsed.flag("duplicates"),
+        ),
+    ];
+    let active: Vec<&str> = exclusive_modes
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+    if active.len() > 1 {
+        return Err(CliError::Arg(format!(
+            "批量归档模式只能选一个，当前同时指定了 {}",
+            active.join("、")
+        )));
+    }
+    // 近重复专属参数不得单独出现：否则会静默落到"归档过期记忆"分支。
+    if !parsed.flag("duplicates") {
+        let dup_only = [
+            ("threshold", parsed.value("threshold").is_some()),
+            ("max-groups", parsed.value("max-groups").is_some()),
+            ("include-synthesis", parsed.flag("include-synthesis")),
+        ];
+        if let Some((name, _)) = dup_only.iter().find(|(_, on)| *on) {
+            return Err(CliError::Arg(format!(
+                "--{name} 只能与 --duplicates 一起使用"
+            )));
+        }
+    }
+    if parsed.flag("delete") && !(parsed.value("project").is_some() && !parsed.flag("duplicates")) {
         return Err(CliError::Arg(
-            "--legacy-synthesis 与 --auto-summary 只能二选一".to_string(),
+            "--delete 只能与 --project 一起使用".to_string(),
+        ));
+    }
+    if parsed.flag("merge") && !parsed.flag("duplicates") {
+        return Err(CliError::Arg(
+            "--merge 只能与 --duplicates 一起使用".to_string(),
+        ));
+    }
+    if parsed.flag("duplicates") {
+        for (name, present) in [
+            ("older-than-days", parsed.value("older-than-days").is_some()),
+            ("limit", parsed.value("limit").is_some()),
+        ] {
+            if present {
+                return Err(CliError::Arg(format!(
+                    "--{name} 不适用于 --duplicates；近重复请用 --max-groups"
+                )));
+            }
+        }
+    }
+    if parsed.value("confirm-project").is_some() && !parsed.flag("delete") {
+        return Err(CliError::Arg(
+            "--confirm-project 只能与 --delete 一起使用".to_string(),
         ));
     }
 
@@ -2499,12 +2581,7 @@ fn cmd_archive(args: &[String]) -> Result<u8, CliError> {
 
     // C6：按标签批量归档（典型用途：清理 auto-summary 自动摘要）。
     if parsed.flag("auto-summary") {
-        let older_than_days = match parsed.value("older-than-days") {
-            Some(raw) => Some(raw.parse::<u64>().map_err(|_| {
-                CliError::Arg(format!("--older-than-days 需要非负整数，收到 `{raw}`"))
-            })?),
-            None => None,
-        };
+        let older_than_days = parse_older_than_days(&parsed)?;
         let body = json!({
             "tag": "auto-summary",
             "older_than_days": older_than_days,
@@ -2532,6 +2609,153 @@ fn cmd_archive(args: &[String]) -> Result<u8, CliError> {
             println!("将归档 {matched} 条 auto-summary 记忆（dry-run，未执行）");
         } else {
             println!("已归档 {archived} 条 auto-summary 记忆（{elapsed_ms}ms）");
+        }
+        return Ok(EXIT_OK);
+    }
+
+    // v0.11.7：按项目批量归档（典型用途：清理基准测试/临时项目）。
+    if parsed.value("project").is_some() && !parsed.flag("duplicates") {
+        let project = parsed
+            .value("project")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if project.is_empty() {
+            return Err(CliError::Arg("--project 不能为空".to_string()));
+        }
+        let delete = parsed.flag("delete");
+        if delete && !parsed.flag("dry-run") {
+            let confirm = parsed.value("confirm-project").unwrap_or_default();
+            if confirm != project {
+                return Err(CliError::Arg(
+                    "--delete 需要 --confirm-project <项目名>，且必须与 --project 逐字一致"
+                        .to_string(),
+                ));
+            }
+        }
+        let mut body = json!({
+            "project": &project,
+            "older_than_days": parse_older_than_days(&parsed)?,
+            "limit": parsed.value_usize("limit", 0)?,
+            "dry_run": parsed.flag("dry-run"),
+        });
+        if delete {
+            body["confirm_project"] = json!(project);
+        }
+        let path = if delete {
+            "/v1/memories/delete-by-project"
+        } else {
+            "/v1/memories/archive-by-project"
+        };
+        let started = Instant::now();
+        let response = client.send("POST", path, Some(&body))?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let matched = response.get("matched").and_then(Value::as_u64).unwrap_or(0);
+        let archived = response
+            .get("archived")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if parsed.flag("json") {
+            print_json(&json!({
+                "schema_version": SCHEMA_VERSION,
+                "ok": true,
+                "project": project,
+                "delete": delete,
+                "matched": matched,
+                "archived": archived,
+                "dry_run": parsed.flag("dry-run"),
+                "elapsed_ms": elapsed_ms,
+            }))?;
+        } else if parsed.flag("dry-run") {
+            println!(
+                "将{} {matched} 条项目 `{project}` 的记忆（dry-run，未执行）",
+                if delete { "删除" } else { "归档" }
+            );
+        } else {
+            println!(
+                "已{} {archived} 条项目 `{project}` 的记忆（{elapsed_ms}ms）",
+                if delete { "删除" } else { "归档" }
+            );
+        }
+        return Ok(EXIT_OK);
+    }
+
+    // v0.11.7：归档近重复记忆的多余副本（每组保留一条）。
+    if parsed.flag("duplicates") {
+        let threshold = match parsed.value("threshold") {
+            Some(raw) => {
+                let value: f32 = raw.parse().map_err(|_| {
+                    CliError::Arg(format!("--threshold 需要 0.5~1.0 的小数，收到 `{raw}`"))
+                })?;
+                if !value.is_finite() || !(0.5..=1.0).contains(&value) {
+                    return Err(CliError::Arg(
+                        "--threshold 需要 0.5~1.0 的有限小数".to_string(),
+                    ));
+                }
+                value
+            }
+            None => 0.85,
+        };
+        let project = parsed
+            .value("project")
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        // `_global_` 是展示标签，近重复的项目过滤是精确匹配，传入只会静默 0 命中。
+        if project == Some("_global_") {
+            return Err(CliError::Arg(
+                "--project 不能是 `_global_`；请省略 --project 以全库检测".to_string(),
+            ));
+        }
+        let merge = parsed.flag("merge");
+        let body = json!({
+            "threshold": threshold,
+            "project": project,
+            "include_synthesis": parsed.flag("include-synthesis"),
+            "max_groups": parsed.value_usize("max-groups", 50)?,
+            "dry_run": parsed.flag("dry-run"),
+        });
+        let path = if merge {
+            "/v1/memories/merge-duplicates"
+        } else {
+            "/v1/memories/archive-duplicates"
+        };
+        let started = Instant::now();
+        let response = client.send("POST", path, Some(&body))?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let matched = if merge {
+            response.get("planned").and_then(Value::as_u64).unwrap_or(0)
+        } else {
+            response.get("matched").and_then(Value::as_u64).unwrap_or(0)
+        };
+        let archived = if merge {
+            response.get("merged").and_then(Value::as_u64).unwrap_or(0)
+        } else {
+            response
+                .get("archived")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        if parsed.flag("json") {
+            print_json(&json!({
+                "schema_version": SCHEMA_VERSION,
+                "ok": true,
+                "threshold": threshold,
+                "merge": merge,
+                "matched": matched,
+                "archived": archived,
+                "dry_run": parsed.flag("dry-run"),
+                "elapsed_ms": elapsed_ms,
+            }))?;
+        } else if parsed.flag("dry-run") {
+            println!(
+                "将{} {matched} 条近重复副本（dry-run，未执行）",
+                if merge { "合并" } else { "归档" }
+            );
+        } else {
+            println!(
+                "已{} {archived} 条近重复副本（{elapsed_ms}ms）",
+                if merge { "合并" } else { "归档" }
+            );
         }
         return Ok(EXIT_OK);
     }

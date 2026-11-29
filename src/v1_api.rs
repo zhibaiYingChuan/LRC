@@ -2662,6 +2662,169 @@ fn absorb_error_response(
 /// **413 Payload Too Large**（不会触达业务逻辑，也就不会占用存储锁）。
 pub const V1_MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// 批量归档端点的公共参数：`(older_than_days, limit, dry_run)`。
+type ArchiveCommonParams = (Option<u64>, usize, bool);
+
+/// 归档端点的统一错误响应（避免 `Result` 返回类型触发 `clippy::type_complexity`）。
+type ArchiveParamError = (StatusCode, Json<serde_json::Value>);
+
+/// 批量归档端点（tag / project）的公共参数。
+///
+/// 返回 `(older_than_days, limit, dry_run)`。
+///
+/// 参数出现但类型不对必须 400，不能静默当成"不限量/不限时间"——
+/// 那会让一次误传把整批记忆归档（v0.11.1 审查 P1）。
+fn parse_archive_common_params(
+    body: &serde_json::Value,
+) -> Result<ArchiveCommonParams, ArchiveParamError> {
+    let older_than_days = match body.get("older_than_days") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(raw) => Some(raw.as_u64().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "invalid_param",
+                    "message": "older_than_days 需要非负整数"
+                })),
+            )
+        })?),
+    };
+    let limit = match body.get("limit") {
+        None | Some(serde_json::Value::Null) => 0usize,
+        Some(raw) => raw.as_u64().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "invalid_param",
+                    "message": "limit 需要非负整数（0 表示不限）"
+                })),
+            )
+        })? as usize,
+    };
+    let dry_run = match body.get("dry_run") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(raw) => raw.as_bool().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "invalid_param",
+                    "message": "dry_run 需要布尔值"
+                })),
+            )
+        })?,
+    };
+    Ok((older_than_days, limit, dry_run))
+}
+
+/// 检测本机 CLI 版本（v0.11.7 / 记忆库维护）。
+///
+/// 只读 `~/.loong-recall/bin/lrc(.exe)` 或 `LRC_CLI_PATH`，运行 `--version`；
+/// 2 秒超时，避免 UI 被卡住的 CLI 拖死。返回结构固定，前端无需处理异常分支。
+fn detect_cli_version(daemon_version: &str) -> serde_json::Value {
+    let exe = if cfg!(windows) { "lrc.exe" } else { "lrc" };
+    let path = std::env::var("LRC_CLI_PATH")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let home = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .ok()?;
+            let candidate = std::path::PathBuf::from(home)
+                .join(".loong-recall")
+                .join("bin")
+                .join(exe);
+            candidate.is_file().then_some(candidate)
+        });
+    let Some(path) = path else {
+        return serde_json::json!({
+            "cli_path": null,
+            "cli_version": null,
+            "daemon_version": daemon_version,
+            "consistent": false,
+            "error": "not_found"
+        });
+    };
+    let mut child = match std::process::Command::new(&path)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            return serde_json::json!({
+                "cli_path": path.display().to_string(),
+                "cli_version": null,
+                "daemon_version": daemon_version,
+                "consistent": false,
+                "error": format!("spawn_failed: {e}")
+            })
+        }
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = String::new();
+                if let Some(mut pipe) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = pipe.read_to_string(&mut stdout);
+                }
+                if !status.success() {
+                    return serde_json::json!({
+                        "cli_path": path.display().to_string(),
+                        "cli_version": null,
+                        "daemon_version": daemon_version,
+                        "consistent": false,
+                        "error": format!("exit_status: {status}")
+                    });
+                }
+                let version = stdout
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let cli_version = (!version.is_empty()).then_some(version);
+                let consistent = cli_version.as_deref() == Some(daemon_version);
+                return serde_json::json!({
+                    "cli_path": path.display().to_string(),
+                    "cli_version": cli_version,
+                    "daemon_version": daemon_version,
+                    "consistent": consistent,
+                    "error": serde_json::Value::Null
+                });
+            }
+            Ok(None) if started.elapsed() < std::time::Duration::from_secs(2) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return serde_json::json!({
+                    "cli_path": path.display().to_string(),
+                    "cli_version": null,
+                    "daemon_version": daemon_version,
+                    "consistent": false,
+                    "error": "timeout"
+                });
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return serde_json::json!({
+                    "cli_path": path.display().to_string(),
+                    "cli_version": null,
+                    "daemon_version": daemon_version,
+                    "consistent": false,
+                    "error": format!("wait_failed: {e}")
+                });
+            }
+        }
+    }
+}
+
 /// 通过闭包捕获 memory_store 和 codebase_manager，无需使用 axum State。
 ///
 /// **默认信任域 = 本地可信域**（`LocalTrusted`）：保持既有调用方（含测试）的语义不变。
@@ -6028,6 +6191,7 @@ pub fn build_v1_router_with_trust(
                                 "memory_archived" => Some(AuditEventType::MemoryArchived),
                                 "memory_unarchived" => Some(AuditEventType::MemoryUnarchived),
                                 "memory_purged" => Some(AuditEventType::MemoryPurged),
+                                "memory_annotated" => Some(AuditEventType::MemoryAnnotated),
                                 "decay_rate_changed" => Some(AuditEventType::DecayRateChanged),
                                 "synthesis_threshold_changed" => Some(AuditEventType::SynthesisThresholdChanged),
                                 "retrieval_weights_adjusted" => Some(AuditEventType::RetrievalWeightsAdjusted),
@@ -6547,44 +6711,8 @@ pub fn build_v1_router_with_trust(
                             )
                         })?
                         .to_string();
-                    // 参数校验：出现但类型不对必须 400，不能静默当成"不限量/不限时间"——
-                    // 那会让一次误传把该标签下的记忆整批归档（v0.11.1 审查 P1）。
-                    let older_than_days = match body.get("older_than_days") {
-                        None | Some(serde_json::Value::Null) => None,
-                        Some(raw) => Some(raw.as_u64().ok_or_else(|| {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({
-                                    "error": "invalid_param",
-                                    "message": "older_than_days 需要非负整数"
-                                })),
-                            )
-                        })?),
-                    };
-                    let limit = match body.get("limit") {
-                        None | Some(serde_json::Value::Null) => 0usize,
-                        Some(raw) => raw.as_u64().ok_or_else(|| {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({
-                                    "error": "invalid_param",
-                                    "message": "limit 需要非负整数（0 表示不限）"
-                                })),
-                            )
-                        })? as usize,
-                    };
-                    let dry_run = match body.get("dry_run") {
-                        None | Some(serde_json::Value::Null) => false,
-                        Some(raw) => raw.as_bool().ok_or_else(|| {
-                            (
-                                StatusCode::BAD_REQUEST,
-                                Json(serde_json::json!({
-                                    "error": "invalid_param",
-                                    "message": "dry_run 需要布尔值"
-                                })),
-                            )
-                        })?,
-                    };
+                    // 参数校验：出现但类型不对必须 400（见 parse_archive_common_params）。
+                    let (older_than_days, limit, dry_run) = parse_archive_common_params(&body)?;
                     let report = tokio::task::spawn_blocking(move || {
                         let guard = store.blocking_write();
                         guard.archive_by_tag(&tag, older_than_days, limit, dry_run)
@@ -6611,6 +6739,679 @@ pub fn build_v1_router_with_trust(
                     Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(
                         serde_json::to_value(report)
                             .unwrap_or_else(|_| serde_json::json!({ "archived": 0 })),
+                    ))
+                }
+            }
+        }))
+        // POST /v1/memories/archive-by-project — 按项目批量归档（v0.11.7）
+        //
+        // 典型用途：把基准测试/临时项目（如 `lme_*`）整批移出活跃库。
+        // 归档是**可恢复**的生命周期迁移（unarchive 可找回），不是删除。
+        // 多租户域禁止（跨租户批量操作）。
+        .route("/memories/archive-by-project", post({
+            let store = metrics_store.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "按项目批量归档仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let project = body
+                        .get("project")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "project 不能为空"
+                                })),
+                            )
+                        })?
+                        .to_string();
+                    let (older_than_days, limit, dry_run) = parse_archive_common_params(&body)?;
+                    let report = tokio::task::spawn_blocking(move || {
+                        // dry-run 只读：不要持写锁，避免阻塞 recall/list。
+                        if dry_run {
+                            let guard = store.blocking_read();
+                            guard.archive_by_project(&project, older_than_days, limit, true)
+                        } else {
+                            let guard = store.blocking_write();
+                            guard.archive_by_project(&project, older_than_days, limit, false)
+                        }
+                    })
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "archive_failed",
+                                "message": format!("归档任务异常终止: {}", e)
+                            })),
+                        )
+                    })?
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "archive_failed",
+                                "message": format!("归档失败: {}", e)
+                            })),
+                        )
+                    })?;
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(
+                        serde_json::to_value(report)
+                            .unwrap_or_else(|_| serde_json::json!({ "archived": 0 })),
+                    ))
+                }
+            }
+        }))
+        // POST /v1/memories/delete-by-project — 按项目永久删除（v0.11.7）
+        //
+        // 删除不可恢复：必须先 dry_run；实际删除时 `confirm_project` 必须与
+        // project 逐字一致。多租户域禁止。
+        .route("/memories/delete-by-project", post({
+            let store = metrics_store.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "按项目删除仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let project = body
+                        .get("project")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "project 不能为空"
+                                })),
+                            )
+                        })?
+                        .to_string();
+                    let (older_than_days, limit, dry_run) = parse_archive_common_params(&body)?;
+                    if !dry_run {
+                        let confirm = body
+                            .get("confirm_project")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if confirm != project {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "confirm_required",
+                                    "message": "删除不可恢复，confirm_project 必须与 project 逐字一致"
+                                })),
+                            ));
+                        }
+                    }
+                    let report = tokio::task::spawn_blocking(move || {
+                        // dry-run 只读：不要持写锁，避免阻塞 recall/list。
+                        if dry_run {
+                            let guard = store.blocking_read();
+                            guard.delete_by_project(&project, older_than_days, limit, true)
+                        } else {
+                            let guard = store.blocking_write();
+                            guard.delete_by_project(&project, older_than_days, limit, false)
+                        }
+                    })
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "delete_failed",
+                                "message": format!("删除任务异常终止: {}", e)
+                            })),
+                        )
+                    })?
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "delete_failed",
+                                "message": format!("删除失败: {}", e)
+                            })),
+                        )
+                    })?;
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(
+                        serde_json::to_value(report)
+                            .unwrap_or_else(|_| serde_json::json!({ "archived": 0 })),
+                    ))
+                }
+            }
+        }))
+        // GET /v1/memories/annotation-candidates — 联想补全候选（v0.11.7）
+        //
+        // 只列高价值且缺 event/entity 的记忆；系统不自动推断。
+        // 多租户域禁止（跨租户内容预览）。
+        .route("/memories/annotation-candidates", get({
+            let store = metrics_store.clone();
+            move |Query(params): Query<HashMap<String, String>>| {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "联想补全候选仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let min_importance = match params.get("min_importance") {
+                        Some(raw) => raw.parse::<u8>().map_err(|_| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": format!("min_importance 需要 1~10 的整数，收到 `{raw}`")
+                                })),
+                            )
+                        })?,
+                        None => 7,
+                    };
+                    if !(1..=10).contains(&min_importance) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_param",
+                                "message": "min_importance 需要 1~10 的整数"
+                            })),
+                        ));
+                    }
+                    let limit = match params.get("limit") {
+                        Some(raw) => raw.parse::<usize>().map_err(|_| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": format!("limit 需要整数，收到 `{raw}`")
+                                })),
+                            )
+                        })?,
+                        None => 50,
+                    };
+                    if limit == 0 || limit > 200 {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_param",
+                                "message": "limit 需要在 1~200 之间"
+                            })),
+                        ));
+                    }
+                    let project = params
+                        .get("project")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    let candidates = tokio::task::spawn_blocking(move || {
+                        let guard = store.blocking_read();
+                        guard.annotation_candidates(min_importance, limit, project.as_deref())
+                    })
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "candidates_failed",
+                                "message": format!("候选任务异常终止: {}", e)
+                            })),
+                        )
+                    })?
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "candidates_failed",
+                                "message": format!("读取候选失败: {}", e)
+                            })),
+                        )
+                    })?;
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(
+                        serde_json::json!({ "total": candidates.len(), "candidates": candidates }),
+                    ))
+                }
+            }
+        }))
+        // POST /v1/memories/annotate — 补全 event_id / entities（v0.11.7）
+        //
+        // 只改这两个字段，不修改正文；实体按 (name, kind) 去重。
+        // 多租户域禁止。
+        .route("/memories/annotate", post({
+            let store = metrics_store.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "联想补全仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let id = body
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "id 不能为空"
+                                })),
+                            )
+                        })?
+                        .to_string();
+                    let event_id = match body.get("event_id") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(raw) => Some(
+                            raw.as_str()
+                                .ok_or_else(|| {
+                                    (
+                                        StatusCode::BAD_REQUEST,
+                                        Json(serde_json::json!({
+                                            "error": "invalid_param",
+                                            "message": "event_id 需要字符串"
+                                        })),
+                                    )
+                                })?
+                                .trim()
+                                .to_string(),
+                        )
+                        .filter(|s| !s.is_empty()),
+                    };
+                    let entities: Option<Vec<EventEntity>> = match body.get("entities") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(raw) => Some(serde_json::from_value(raw.clone()).map_err(|e| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": format!("entities 格式错误: {e}")
+                                })),
+                            )
+                        })?),
+                    };
+                    if event_id.is_none() && entities.is_none() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_param",
+                                "message": "至少提供 event_id 或 entities"
+                            })),
+                        ));
+                    }
+                    let result = tokio::task::spawn_blocking(move || {
+                        let guard = store.blocking_write();
+                        guard.annotate_memory(&id, event_id.as_deref(), entities.as_deref())
+                    })
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "annotate_failed",
+                                "message": format!("补全任务异常终止: {}", e)
+                            })),
+                        )
+                    })?
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "annotate_failed",
+                                "message": format!("补全失败: {}", e)
+                            })),
+                        )
+                    })?;
+                    match result {
+                        Some(memory) => Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(
+                            serde_json::json!({ "ok": true, "memory": memory }),
+                        )),
+                        None => Err((
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({
+                                "error": "not_found",
+                                "message": "记忆不存在"
+                            })),
+                        )),
+                    }
+                }
+            }
+        }))
+        // POST /v1/memories/archive-duplicates — 归档近重复副本（v0.11.7）
+        //
+        // 每组保留 importance 最高的一条，其余归档（可 unarchive 恢复）。
+        // 近重复是**近似**结果，调用方应先 dry_run 预览。
+        // 多租户域禁止（跨租户内容比较）。
+        .route("/memories/archive-duplicates", post({
+            let store = metrics_store.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "归档近重复记忆仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let threshold = match body.get("threshold") {
+                        None | Some(serde_json::Value::Null) => 0.85f32,
+                        Some(raw) => raw.as_f64().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "threshold 需要 0.5~1.0 的小数"
+                                })),
+                            )
+                        })? as f32,
+                    };
+                    // NaN / Infinity 不能进存储层：NaN 参与比较恒为 false，
+                    // 会让任意两条都被判成"近重复"。
+                    if !threshold.is_finite() || !(0.5..=1.0).contains(&threshold) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_param",
+                                "message": "threshold 需要 0.5~1.0 的有限小数"
+                            })),
+                        ));
+                    }
+                    // project 为空串按「全库」处理，与 GET /memories/duplicates 一致。
+                    let project = match body.get("project") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(raw) => {
+                            let raw = raw.as_str().ok_or_else(|| {
+                                (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({
+                                        "error": "invalid_param",
+                                        "message": "project 需要字符串"
+                                    })),
+                                )
+                            })?;
+                            let raw = raw.trim();
+                            if raw.is_empty() {
+                                None
+                            } else {
+                                Some(raw.to_string())
+                            }
+                        }
+                    };
+                    // `_global_` 是统计展示标签，不是真实项目名；近重复的项目过滤
+                    // 是精确匹配，传入它只会静默 0 命中。显式拒绝，避免用户以为
+                    // "已处理全局记忆"。
+                    if project.as_deref() == Some("_global_") {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_param",
+                                "message": "project 不能是 `_global_`；请省略 project 以全库检测"
+                            })),
+                        ));
+                    }
+                    let include_synthesis = match body.get("include_synthesis") {
+                        None | Some(serde_json::Value::Null) => false,
+                        Some(raw) => raw.as_bool().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "include_synthesis 需要布尔值"
+                                })),
+                            )
+                        })?,
+                    };
+                    let max_groups = match body.get("max_groups") {
+                        None | Some(serde_json::Value::Null) => 50usize,
+                        Some(raw) => raw.as_u64().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "max_groups 需要非负整数"
+                                })),
+                            )
+                        })? as usize,
+                    };
+                    let dry_run = match body.get("dry_run") {
+                        None | Some(serde_json::Value::Null) => false,
+                        Some(raw) => raw.as_bool().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "dry_run 需要布尔值"
+                                })),
+                            )
+                        })?,
+                    };
+                    let report = tokio::task::spawn_blocking(move || {
+                        // 近重复 LSH 可能耗时 10~20s；dry-run 只读，不能持写锁。
+                        if dry_run {
+                            let guard = store.blocking_read();
+                            guard.archive_duplicates(
+                                threshold,
+                                project.as_deref(),
+                                include_synthesis,
+                                max_groups,
+                                true,
+                            )
+                        } else {
+                            let guard = store.blocking_write();
+                            guard.archive_duplicates(
+                                threshold,
+                                project.as_deref(),
+                                include_synthesis,
+                                max_groups,
+                                false,
+                            )
+                        }
+                    })
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "archive_failed",
+                                "message": format!("归档任务异常终止: {}", e)
+                            })),
+                        )
+                    })?
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "archive_failed",
+                                "message": format!("归档失败: {}", e)
+                            })),
+                        )
+                    })?;
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(
+                        serde_json::to_value(report)
+                            .unwrap_or_else(|_| serde_json::json!({ "archived": 0 })),
+                    ))
+                }
+            }
+        }))
+        // POST /v1/memories/merge-duplicates — 合并近重复元数据并归档副本（v0.11.7）
+        //
+        // 每组保留一条最优副本，合并 tags/entities/source_ids，不重写正文；
+        // 其余副本归档（可恢复）。近重复是近似结果，调用方应先 dry_run。
+        // 多租户域禁止。
+        .route("/memories/merge-duplicates", post({
+            let store = metrics_store.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "合并近重复记忆仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let threshold = match body.get("threshold") {
+                        None | Some(serde_json::Value::Null) => 0.85f32,
+                        Some(raw) => raw.as_f64().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "threshold 需要 0.5~1.0 的小数"
+                                })),
+                            )
+                        })? as f32,
+                    };
+                    if !threshold.is_finite() || !(0.5..=1.0).contains(&threshold) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_param",
+                                "message": "threshold 需要 0.5~1.0 的有限小数"
+                            })),
+                        ));
+                    }
+                    let project = match body.get("project") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(raw) => {
+                            let raw = raw.as_str().ok_or_else(|| {
+                                (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({
+                                        "error": "invalid_param",
+                                        "message": "project 需要字符串"
+                                    })),
+                                )
+                            })?;
+                            let raw = raw.trim();
+                            if raw.is_empty() {
+                                None
+                            } else {
+                                Some(raw.to_string())
+                            }
+                        }
+                    };
+                    if project.as_deref() == Some("_global_") {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": "invalid_param",
+                                "message": "project 不能是 `_global_`；请省略 project 以全库检测"
+                            })),
+                        ));
+                    }
+                    let include_synthesis = match body.get("include_synthesis") {
+                        None | Some(serde_json::Value::Null) => false,
+                        Some(raw) => raw.as_bool().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "include_synthesis 需要布尔值"
+                                })),
+                            )
+                        })?,
+                    };
+                    let max_groups = match body.get("max_groups") {
+                        None | Some(serde_json::Value::Null) => 50usize,
+                        Some(raw) => raw.as_u64().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "max_groups 需要非负整数"
+                                })),
+                            )
+                        })? as usize,
+                    };
+                    let dry_run = match body.get("dry_run") {
+                        None | Some(serde_json::Value::Null) => false,
+                        Some(raw) => raw.as_bool().ok_or_else(|| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_param",
+                                    "message": "dry_run 需要布尔值"
+                                })),
+                            )
+                        })?,
+                    };
+                    let report = tokio::task::spawn_blocking(move || {
+                        // 近重复 LSH 可能耗时 10~20s；dry-run 只读，不能持写锁。
+                        if dry_run {
+                            let guard = store.blocking_read();
+                            guard.merge_duplicates(
+                                threshold,
+                                project.as_deref(),
+                                include_synthesis,
+                                max_groups,
+                                true,
+                            )
+                        } else {
+                            let guard = store.blocking_write();
+                            guard.merge_duplicates(
+                                threshold,
+                                project.as_deref(),
+                                include_synthesis,
+                                max_groups,
+                                false,
+                            )
+                        }
+                    })
+                    .await
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "merge_failed",
+                                "message": format!("合并任务异常终止: {}", e)
+                            })),
+                        )
+                    })?
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "merge_failed",
+                                "message": format!("合并失败: {}", e)
+                            })),
+                        )
+                    })?;
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(
+                        serde_json::to_value(report)
+                            .unwrap_or_else(|_| serde_json::json!({ "merged": 0 })),
                     ))
                 }
             }
@@ -8546,10 +9347,19 @@ pub fn build_v1_router_with_trust(
         // 当调节器因连续无效调节被冻结后，用户可通过此端点手动解冻。
         // 解冻后记录 RegulatorUnfrozen 审计事件，恢复自动调节能力。
         .route("/regulator/unfreeze", post({
-            let store = regulator_store;
+            let store = regulator_store.clone();
             move || {
                 let store = store.clone();
                 async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "调节器解冻仅限本地可信域"
+                            })),
+                        ));
+                    }
                     let store = store.write().await;
 
                     let was_frozen = store.dao_regulator.read_recover().is_frozen();
@@ -8577,6 +9387,104 @@ pub fn build_v1_router_with_trust(
                     })))
                 }
             }
+        }))
+        // GET /v1/health/regulator — 调节器状态与冻结原因（v0.11.7）
+        .route("/health/regulator", get({
+            let store = regulator_store.clone();
+            move || {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "调节器状态仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let guard = store.read().await;
+                    let state = guard.dao_regulator.read_recover().get_state();
+                    let reason = if state.is_frozen {
+                        format!(
+                            "连续 {} 次无效调节（阈值 {}），上次动作：{}",
+                            state.consecutive_ineffective,
+                            state.freeze_threshold,
+                            state.last_action_tag.as_deref().unwrap_or("未知")
+                        )
+                    } else if state.is_drifting {
+                        format!(
+                            "连续 {} 次同方向调节（阈值 {}）",
+                            state.consecutive_same_direction, state.drift_threshold
+                        )
+                    } else if state.is_oscillating {
+                        "检测到调节振荡".to_string()
+                    } else {
+                        "调节器运行正常".to_string()
+                    };
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(serde_json::json!({
+                        "state": state,
+                        "reason": reason
+                    })))
+                }
+            }
+        }))
+        // POST /v1/regulator/reset — 完整重置调节器（v0.11.7）
+        .route("/regulator/reset", post({
+            let store = regulator_store.clone();
+            move || {
+                let store = store.clone();
+                async move {
+                    if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "error": "admin_only",
+                                "message": "调节器重置仅限本地可信域"
+                            })),
+                        ));
+                    }
+                    let store = store.write().await;
+                    store.dao_regulator.write_recover().reset();
+                    store.record_audit(
+                        AuditEventType::RegulatorUnfrozen,
+                        "调节器已完整重置",
+                        "用户通过 /v1/regulator/reset 清空冻结/漂移/振荡/步长/耦合状态",
+                        Vec::new(),
+                    );
+                    let state = store.dao_regulator.read_recover().get_state();
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(serde_json::json!({
+                        "ok": true,
+                        "state": state,
+                        "message": "调节器已完整重置；若指标仍异常，可能再次冻结"
+                    })))
+                }
+            }
+        }))
+        // GET /v1/health/cli — CLI 与 daemon 版本检查（v0.11.7）
+        .route("/health/cli", get(move || async move {
+            if trust_mode == crate::privacy::TrustMode::MultiTenant {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "admin_only",
+                        "message": "CLI 版本检查仅限本地可信域"
+                    })),
+                ));
+            }
+            let daemon_version = env!("CARGO_PKG_VERSION").to_string();
+            let info = tokio::task::spawn_blocking(move || detect_cli_version(&daemon_version))
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "error": "version_check_failed",
+                            "message": format!("版本检查任务异常终止: {}", e)
+                        })),
+                    )
+                })?;
+            Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(info))
         }))
         // GET /v1/benchmarks/report — 三层基准测试报告
         // 使用缓存避免每次请求都重新运行耗时的基准测试

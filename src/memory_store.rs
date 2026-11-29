@@ -68,7 +68,9 @@ use crate::engine::user_feedback::{
     AffectedMemoryInfo, ImplicitSignal, MemoryGraphQuery, UserFeedback,
 };
 use crate::graph_store::{EdgeType, GraphMemoryStore, MemoryEdge};
-use crate::memory_types::{DecayConfig, EntityKind, Importance, Memory, MemoryType, PrivacyLevel};
+use crate::memory_types::{
+    DecayConfig, EntityKind, EventEntity, Importance, Memory, MemoryType, PrivacyLevel,
+};
 use crate::persistence::{AssocFrequency, Persistence, PersistenceError};
 
 /// 记忆写入性能剖析输出
@@ -869,9 +871,10 @@ pub(crate) fn is_record_edge_type(rel: &str) -> bool {
 /// 在此重导出以保持 `crate::memory_store::Xxx` 既有路径与
 /// `use crate::memory_store::*` 调用方**零改动**。
 pub use crate::memory_store_types::{
-    ArchiveByTagReport, AssociatedMemory, AssociationGraph, DuplicateGroup, DuplicateReport,
-    GraphEdge, GraphNode, ListFilter, MemoryAssociation, MemoryStats, RecallFilter, RecallResult,
-    RegulatorHeartbeat, SortBy, SortOrder, StoredEdge, SynthesisSnapshot,
+    AnnotationCandidate, ArchiveByTagReport, AssociatedMemory, AssociationGraph,
+    DeleteByProjectReport, DuplicateGroup, DuplicateReport, GraphEdge, GraphNode, ListFilter,
+    MemoryAssociation, MemoryStats, MergeDuplicateGroup, MergeDuplicatesReport, RecallFilter,
+    RecallResult, RegulatorHeartbeat, SortBy, SortOrder, StoredEdge, SynthesisSnapshot,
 };
 
 /// 批量编码（**纯函数 / 无泛型**，可在存储锁之外调用）：记忆文本 → 洛书向量。
@@ -10351,6 +10354,18 @@ impl<P: Persistence> MemoryStore<P> {
         Ok(count)
     }
 
+    /// 批量归档的时间截断（`older_than_days` → 截止时间）。
+    ///
+    /// 天数来自 HTTP/CLI，属于外部输入：`chrono::Duration::days` 在超大天数下
+    /// 会 panic（`u64::MAX` 转 `i64` 后仍越界）。这里统一收敛到 100 年，
+    /// 语义上等价于"不过滤"，但不会把参数错误变成 500。
+    fn archive_cutoff(older_than_days: Option<u64>) -> Option<chrono::DateTime<chrono::Utc>> {
+        const MAX_OLDER_THAN_DAYS: u64 = 36_500;
+        older_than_days.map(|days| {
+            chrono::Utc::now() - chrono::Duration::days(days.min(MAX_OLDER_THAN_DAYS) as i64)
+        })
+    }
+
     /// 按标签批量归档（v0.11.1 / C6）。
     ///
     /// - `tag`：目标标签（如 `auto-summary`）
@@ -10367,9 +10382,7 @@ impl<P: Persistence> MemoryStore<P> {
         dry_run: bool,
     ) -> Result<ArchiveByTagReport, PersistenceError> {
         let all = self.load_cached()?;
-        let cutoff = older_than_days.map(|days| {
-            chrono::Utc::now() - chrono::Duration::days(days.min(i64::MAX as u64) as i64)
-        });
+        let cutoff = Self::archive_cutoff(older_than_days);
         let mut matched: Vec<Memory> = all
             .iter()
             .filter(|m| m.tags.iter().any(|t| t == tag))
@@ -10393,6 +10406,212 @@ impl<P: Persistence> MemoryStore<P> {
         self.archive_selected(
             matched,
             format!("按标签 `{}` 归档 {} 条记忆", tag, matched_count),
+        )?;
+        Ok(ArchiveByTagReport {
+            matched: matched_count,
+            archived: matched_count,
+            memory_ids,
+        })
+    }
+
+    /// 按项目批量归档（v0.11.7 / 记忆库维护）。
+    ///
+    /// - `project`：目标项目名（**精确匹配**，大小写敏感）
+    /// - `older_than_days`：只归档创建时间早于 N 天的记忆（`None` = 不限）
+    /// - `limit`：最多处理条数（`0` = 不限；按 `created_at` 从旧到新）
+    /// - `dry_run`：只返回命中清单，不实际归档
+    ///
+    /// 与 [`Self::archive_by_tag`] 的差别只在筛选维度：项目名精确匹配，
+    /// 不会像标签那样因为共享标签而误伤其他项目。
+    ///
+    /// `_global_` 与 `stats().by_project` 的展示口径一致，匹配**无项目归属**
+    /// （`project == None`）的记忆。
+    ///
+    /// 归档是**可恢复**的生命周期迁移（`unarchive` 可找回），不是删除。
+    pub fn archive_by_project(
+        &self,
+        project: &str,
+        older_than_days: Option<u64>,
+        limit: usize,
+        dry_run: bool,
+    ) -> Result<ArchiveByTagReport, PersistenceError> {
+        let target = project.trim();
+        // 空项目名不得退化成"匹配所有无项目记忆"：直接返回空报告。
+        if target.is_empty() {
+            return Ok(ArchiveByTagReport {
+                matched: 0,
+                archived: 0,
+                memory_ids: Vec::new(),
+            });
+        }
+        let all = self.load_cached()?;
+        let cutoff = Self::archive_cutoff(older_than_days);
+        let mut matched: Vec<Memory> = all
+            .iter()
+            .filter(|m| match m.project.as_deref() {
+                Some(p) => p == target,
+                None => target == "_global_",
+            })
+            .filter(|m| cutoff.map(|c| m.created_at < c).unwrap_or(true))
+            .map(|m| m.as_ref().clone())
+            .collect();
+        // 最旧优先：分块归档时先清理历史积压。
+        matched.sort_by_key(|m| m.created_at);
+        if limit > 0 {
+            matched.truncate(limit);
+        }
+        let matched_count = matched.len();
+        let memory_ids: Vec<String> = matched.iter().map(|m| m.id.clone()).collect();
+        if dry_run || matched.is_empty() {
+            return Ok(ArchiveByTagReport {
+                matched: matched_count,
+                archived: 0,
+                memory_ids,
+            });
+        }
+        self.archive_selected(
+            matched,
+            format!("按项目 `{}` 归档 {} 条记忆", target, matched_count),
+        )?;
+        Ok(ArchiveByTagReport {
+            matched: matched_count,
+            archived: matched_count,
+            memory_ids,
+        })
+    }
+
+    /// 按项目批量**删除**（v0.11.7 / 记忆库维护）。
+    ///
+    /// 与 [`Self::archive_by_project`] 同筛选口径，但删除**不可恢复**：
+    /// 调用方（REST/CLI/UI）必须先 `dry_run` 预览，并要求用户二次确认
+    /// （REST 要求 `confirm_project` 与项目名逐字一致）。
+    pub fn delete_by_project(
+        &self,
+        project: &str,
+        older_than_days: Option<u64>,
+        limit: usize,
+        dry_run: bool,
+    ) -> Result<ArchiveByTagReport, PersistenceError> {
+        let target = project.trim();
+        if target.is_empty() {
+            return Ok(ArchiveByTagReport {
+                matched: 0,
+                archived: 0,
+                memory_ids: Vec::new(),
+            });
+        }
+        let all = self.load_cached()?;
+        let cutoff = Self::archive_cutoff(older_than_days);
+        let mut matched: Vec<Memory> = all
+            .iter()
+            .filter(|m| match m.project.as_deref() {
+                Some(p) => p == target,
+                None => target == "_global_",
+            })
+            .filter(|m| cutoff.map(|c| m.created_at < c).unwrap_or(true))
+            .map(|m| m.as_ref().clone())
+            .collect();
+        matched.sort_by_key(|m| m.created_at);
+        if limit > 0 {
+            matched.truncate(limit);
+        }
+        let matched_count = matched.len();
+        let memory_ids: Vec<String> = matched.iter().map(|m| m.id.clone()).collect();
+        if dry_run || matched.is_empty() {
+            return Ok(ArchiveByTagReport {
+                matched: matched_count,
+                archived: 0,
+                memory_ids,
+            });
+        }
+        let deleted = self.delete_selected(
+            matched,
+            format!("按项目 `{}` 永久删除 {} 条记忆", target, matched_count),
+        )?;
+        Ok(ArchiveByTagReport {
+            matched: matched_count,
+            archived: deleted,
+            memory_ids,
+        })
+    }
+
+    /// 归档**近重复记忆的多余副本**（v0.11.7 / 记忆库维护）。
+    ///
+    /// 每组只保留一条"最优"副本，其余归档（可恢复）。保留规则按优先级：
+    /// 1. `importance` 高者；
+    /// 2. 正文更长者（信息更完整）；
+    /// 3. `created_at` 更新者。
+    ///
+    /// - `threshold`：Jaccard 阈值（内部夹取到 0.5~1.0）
+    /// - `project`：只在该项目内检测（`None` = 全库）
+    /// - `include_synthesis`：是否把派生合成记忆纳入检测
+    /// - `max_groups`：最多处理多少组（内部夹取到 1~100）
+    /// - `dry_run`：只返回将归档的清单
+    ///
+    /// 注意：近重复是**近似**结果（MinHash-LSH），调用方应先 `dry_run`
+    /// 预览再执行，不要把它当成"内容完全一致"的精确去重。
+    ///
+    /// `project` 为 `None` 表示全库；`_global_` 只是展示标签，不是真实项目名，
+    /// 调用方应显式拒绝（`near_duplicate_groups` 的项目过滤是精确匹配，
+    /// 传入 `_global_` 会静默 0 命中）。
+    pub fn archive_duplicates(
+        &self,
+        threshold: f32,
+        project: Option<&str>,
+        include_synthesis: bool,
+        max_groups: usize,
+        dry_run: bool,
+    ) -> Result<ArchiveByTagReport, PersistenceError> {
+        let report =
+            self.near_duplicate_groups(threshold, max_groups, 0, project, include_synthesis)?;
+        if report.groups.is_empty() {
+            return Ok(ArchiveByTagReport {
+                matched: 0,
+                archived: 0,
+                memory_ids: Vec::new(),
+            });
+        }
+        // 组内 ID 只用于定位；重新取一遍记忆以拿到 importance/正文/时间。
+        let all = self.load_cached()?;
+        let by_id: std::collections::HashMap<&str, &Memory> =
+            all.iter().map(|m| (m.id.as_str(), m.as_ref())).collect();
+        let mut victims: Vec<Memory> = Vec::new();
+        for group in &report.groups {
+            let mut members: Vec<&Memory> = group
+                .memory_ids
+                .iter()
+                .filter_map(|id| by_id.get(id.as_str()).copied())
+                .collect();
+            if members.len() < 2 {
+                continue;
+            }
+            // 保留"最优"副本，其余归档。排序完全确定，避免同分时结果漂移。
+            members.sort_by(|a, b| {
+                b.importance
+                    .value()
+                    .cmp(&a.importance.value())
+                    .then_with(|| b.content.chars().count().cmp(&a.content.chars().count()))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            victims.extend(members.into_iter().skip(1).cloned());
+        }
+        victims.sort_by_key(|m| m.created_at);
+        let matched_count = victims.len();
+        let memory_ids: Vec<String> = victims.iter().map(|m| m.id.clone()).collect();
+        if dry_run || victims.is_empty() {
+            return Ok(ArchiveByTagReport {
+                matched: matched_count,
+                archived: 0,
+                memory_ids,
+            });
+        }
+        self.archive_selected(
+            victims,
+            format!(
+                "归档近重复记忆的多余副本 {} 条（每组保留一条）",
+                matched_count
+            ),
         )?;
         Ok(ArchiveByTagReport {
             matched: matched_count,
@@ -10446,6 +10665,249 @@ impl<P: Persistence> MemoryStore<P> {
             archived: matched_count,
             memory_ids,
         })
+    }
+
+    /// 合并近重复记忆的元数据并归档副本（v0.11.7 / 记忆库维护）。
+    ///
+    /// 每组保留一条"最优"副本（规则同 [`Self::archive_duplicates`]），
+    /// 把其余副本的 `tags` / `entities` / `source_ids` 并入保留项，
+    /// `importance` 取最大，`event_id` 缺失时取第一个非空值；
+    /// **不重写正文**，避免合并改变语义。其余副本归档（可恢复）。
+    pub fn merge_duplicates(
+        &self,
+        threshold: f32,
+        project: Option<&str>,
+        include_synthesis: bool,
+        max_groups: usize,
+        dry_run: bool,
+    ) -> Result<MergeDuplicatesReport, PersistenceError> {
+        let report =
+            self.near_duplicate_groups(threshold, max_groups, 0, project, include_synthesis)?;
+        if report.groups.is_empty() {
+            return Ok(MergeDuplicatesReport {
+                matched_groups: 0,
+                planned: 0,
+                merged: 0,
+                groups: Vec::new(),
+                memory_ids: Vec::new(),
+            });
+        }
+        let all = self.load_cached()?;
+        let by_id: std::collections::HashMap<&str, &Memory> =
+            all.iter().map(|m| (m.id.as_str(), m.as_ref())).collect();
+        let mut groups: Vec<MergeDuplicateGroup> = Vec::new();
+        let mut keepers: Vec<Memory> = Vec::new();
+        let mut victims: Vec<Memory> = Vec::new();
+        for group in &report.groups {
+            let mut members: Vec<&Memory> = group
+                .memory_ids
+                .iter()
+                .filter_map(|id| by_id.get(id.as_str()).copied())
+                .collect();
+            if members.len() < 2 {
+                continue;
+            }
+            // 与 archive_duplicates 同一保留规则，保证两种操作看到同一条 keeper。
+            members.sort_by(|a, b| {
+                b.importance
+                    .value()
+                    .cmp(&a.importance.value())
+                    .then_with(|| b.content.chars().count().cmp(&a.content.chars().count()))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let keeper = members[0];
+            let merged_members = &members[1..];
+            let mut updated = keeper.clone();
+            for memory in merged_members {
+                for tag in &memory.tags {
+                    if !updated.tags.contains(tag) {
+                        updated.tags.push(tag.clone());
+                    }
+                }
+                for entity in &memory.entities {
+                    if !updated.entities.contains(entity) {
+                        updated.entities.push(entity.clone());
+                    }
+                }
+                for source_id in &memory.source_ids {
+                    if !updated.source_ids.contains(source_id) {
+                        updated.source_ids.push(source_id.clone());
+                    }
+                }
+                if memory.importance.value() > updated.importance.value() {
+                    updated.importance = memory.importance;
+                }
+                if updated.event_id.is_none() {
+                    updated.event_id = memory.event_id.clone();
+                }
+            }
+            updated.updated_at = chrono::Utc::now();
+            groups.push(MergeDuplicateGroup {
+                keeper_id: keeper.id.clone(),
+                merged_ids: merged_members.iter().map(|m| m.id.clone()).collect(),
+                similarity: group.similarity,
+            });
+            victims.extend(merged_members.iter().map(|m| (*m).clone()));
+            keepers.push(updated);
+        }
+        let planned = victims.len();
+        let memory_ids: Vec<String> = victims.iter().map(|m| m.id.clone()).collect();
+        if dry_run || victims.is_empty() {
+            return Ok(MergeDuplicatesReport {
+                matched_groups: groups.len(),
+                planned,
+                merged: 0,
+                groups,
+                memory_ids,
+            });
+        }
+        // 先写保留项，再归档副本：写失败时副本仍在活跃库，不会出现"两边都没有"。
+        self.persistence.update_memories(&keepers)?;
+        self.archive_selected(victims, format!("合并近重复记忆：归档 {} 条副本", planned))?;
+        Ok(MergeDuplicatesReport {
+            matched_groups: groups.len(),
+            planned,
+            merged: planned,
+            groups,
+            memory_ids,
+        })
+    }
+
+    /// 列出高价值且缺 event/entity 的记忆（v0.11.7 / 联想补全候选）。
+    ///
+    /// 只覆盖 `decision` / `experience` / `fact`，且 `importance >= min_importance`；
+    /// 系统**不自动推断** event_id/entities，只把候选交给用户判断。
+    pub fn annotation_candidates(
+        &self,
+        min_importance: u8,
+        limit: usize,
+        project: Option<&str>,
+    ) -> Result<Vec<AnnotationCandidate>, PersistenceError> {
+        let all = self.load_cached()?;
+        let mut out: Vec<AnnotationCandidate> = all
+            .iter()
+            .map(|m| m.as_ref())
+            .filter(|m| {
+                matches!(
+                    m.memory_type,
+                    MemoryType::Decision | MemoryType::Experience | MemoryType::Fact
+                )
+            })
+            .filter(|m| m.importance.value() >= min_importance)
+            .filter(|m| m.event_id.is_none() || m.entities.is_empty())
+            .filter(|m| project.map_or(true, |p| m.project.as_deref() == Some(p)))
+            .map(|m| AnnotationCandidate {
+                id: m.id.clone(),
+                content: m.content.chars().take(200).collect(),
+                project: m.project.clone(),
+                memory_type: m.memory_type.as_str().to_string(),
+                importance: m.importance.value(),
+                has_event: m.event_id.is_some(),
+                has_entities: !m.entities.is_empty(),
+                created_at: m.created_at.to_rfc3339(),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.importance
+                .cmp(&a.importance)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        if limit > 0 {
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+
+    /// 给单条记忆补全 `event_id` / `entities`（不修改正文）。
+    ///
+    /// 实体按 `(name, kind)` 去重；`event_id` 只接受非空值。
+    /// 返回更新后的记忆；ID 不存在时返回 `None`。
+    pub fn annotate_memory(
+        &self,
+        id: &str,
+        event_id: Option<&str>,
+        entities: Option<&[EventEntity]>,
+    ) -> Result<Option<Memory>, PersistenceError> {
+        let all = self.load_cached()?;
+        let Some(mut memory) = all.iter().find(|m| m.id == id).map(|m| m.as_ref().clone()) else {
+            return Ok(None);
+        };
+        let mut changed = false;
+        if let Some(event_id) = event_id {
+            let event_id = event_id.trim();
+            if !event_id.is_empty() && memory.event_id.as_deref() != Some(event_id) {
+                memory.event_id = Some(event_id.to_string());
+                changed = true;
+            }
+        }
+        if let Some(entities) = entities {
+            for entity in entities {
+                let name = entity.name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let normalized = EventEntity::new(name, entity.kind);
+                if !memory.entities.contains(&normalized) {
+                    memory.entities.push(normalized);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(Some(memory));
+        }
+        memory.updated_at = chrono::Utc::now();
+        self.persistence
+            .update_memories(std::slice::from_ref(&memory))?;
+        self.invalidate_cache();
+        self.record_audit(
+            AuditEventType::MemoryAnnotated,
+            format!("补全记忆 {} 的 event/entity", id),
+            "记忆库维护页手动补全；不修改正文",
+            vec![id.to_string()],
+        );
+        Ok(Some(memory))
+    }
+
+    /// 永久删除一组已筛选的记忆（`delete_by_project` 用）。
+    ///
+    /// 与 [`Self::archive_selected`] 的差别：不写 archive，直接 tombstone。
+    /// 删除不可恢复；调用方必须已完成 dry-run 与二次确认。
+    fn delete_selected(
+        &self,
+        selected: Vec<Memory>,
+        description: String,
+    ) -> Result<usize, PersistenceError> {
+        if selected.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = selected.iter().map(|m| m.id.clone()).collect();
+        let deleted = self.persistence.delete_memories(&ids)?;
+        // 批量删除后整库缓存失效一次：逐条 `cache.remove` 会反复重建 id 索引，
+        // 大批量时退化为 O(N²)（v0.11.7 审查 P2）。
+        self.invalidate_cache();
+        for memory in &selected {
+            self.clear_lifecycle(&memory.id);
+        }
+        // 与 forget 一致：图边清理失败不阻断主操作，但必须发声。
+        if let Some(ref mut graph) = *self.graph_store.write_recover() {
+            let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            if let Err(e) = graph.remove_edges_of_memories(&id_refs) {
+                eprintln!(
+                    "[delete] 批量清理 {} 条记忆的图边失败（删除已成功）: {}",
+                    ids.len(),
+                    e
+                );
+            }
+        }
+        self.record_audit(
+            AuditEventType::MemoryDeleted,
+            description,
+            "删除不可恢复；由记忆库维护页发起",
+            ids,
+        );
+        Ok(deleted)
     }
 
     /// 归档一组**已筛选**的记忆（`archive_expired` / `archive_by_tag` 共用）。
@@ -10527,9 +10989,13 @@ impl<P: Persistence> MemoryStore<P> {
         // 过滤必须在 total/scanned 之前：否则报告会声称「扫描了全库」，
         // 而调用方以为拿到的是项目范围。`project` 语义与 ListFilter 一致：
         // None=全库，Some(p)=精确匹配（大小写敏感）。
+        // 过期记忆已不在活跃库中，不能参与近重复检测：否则它可能因 importance
+        // 更高被选为 keeper，导致活跃副本被归档、或合并结果写进不可见过的条目
+        // （v0.11.7 提交前审查 P1）。
         let snapshot: Vec<&Memory> = all
             .iter()
             .map(|m| m.as_ref())
+            .filter(|m| !m.is_expired())
             .filter(|m| include_synthesis || m.memory_type != MemoryType::Synthesis)
             .filter(|m| project.map_or(true, |p| m.project.as_deref() == Some(p)))
             .collect();
@@ -10623,7 +11089,15 @@ impl<P: Persistence> MemoryStore<P> {
                 similarity: max_sim.get(&root).copied().unwrap_or(threshold),
             })
             .collect();
-        groups.sort_by_key(|a| std::cmp::Reverse(a.memory_ids.len()));
+        // 先按组大小降序，再按组内最小 ID 升序：保证组数超过 `max_groups` 时
+        // **截断选择**也是确定的。否则 `HashMap` 的随机迭代顺序会让 dry_run
+        // 预览与实际执行归档到不同的组（v0.11.7 审查 P1）。
+        groups.sort_by(|a, b| {
+            b.memory_ids
+                .len()
+                .cmp(&a.memory_ids.len())
+                .then_with(|| a.memory_ids.iter().min().cmp(&b.memory_ids.iter().min()))
+        });
         if groups.len() > max_groups {
             truncated = true;
             groups.truncate(max_groups);

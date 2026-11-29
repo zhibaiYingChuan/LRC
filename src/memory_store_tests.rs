@@ -9122,6 +9122,297 @@ mod tests {
         );
     }
 
+    /// v0.11.7：按项目批量归档——dry_run 不写、limit 生效、其他项目与全局记忆不受影响。
+    #[test]
+    fn archive_by_project_dry_run_and_limit() {
+        let (_dir, store) = make_store_with_threshold(0.99);
+        for i in 0..3 {
+            let mut memory = make_test_memory(
+                &format!("基准测试会话 {i}：这是第 {i} 条独立内容"),
+                MemoryType::Conversation,
+            );
+            memory.project = Some("lme_test".to_string());
+            memory.created_at = Utc::now() - Duration::days(10 + (i as i64) * 5);
+            store.remember(memory).expect("写入");
+        }
+        let mut keep = make_test_memory("其他项目的重要决策", MemoryType::Decision);
+        keep.project = Some("keep".to_string());
+        store.remember(keep).expect("写入");
+        store
+            .remember(make_test_memory("无项目归属的全局记忆", MemoryType::Fact))
+            .expect("写入");
+
+        // older_than_days：只命中 15/20 天前的两条，排除 10 天前那条。
+        let cutoff = store
+            .archive_by_project("lme_test", Some(12), 0, true)
+            .expect("dry-run");
+        assert_eq!(cutoff.matched, 2, "older_than_days 应过滤掉较新的记录");
+
+        let dry = store
+            .archive_by_project("lme_test", None, 2, true)
+            .expect("dry-run");
+        assert_eq!(dry.matched, 2, "limit 应生效");
+        assert_eq!(dry.archived, 0, "dry-run 不得归档");
+        assert_eq!(
+            store.stats().expect("统计").total_memories,
+            5,
+            "dry-run 不得改变活跃库"
+        );
+
+        let done = store
+            .archive_by_project("lme_test", None, 2, false)
+            .expect("归档");
+        assert_eq!(done.matched, 2);
+        assert_eq!(done.archived, 2);
+        assert_eq!(
+            store.stats().expect("统计").total_memories,
+            3,
+            "应保留 keep、全局与 1 条未达 limit 的 lme_test"
+        );
+
+        // `_global_` 与 stats 展示口径一致：匹配无项目归属的记忆。
+        let dry_global = store
+            .archive_by_project("_global_", None, 0, true)
+            .expect("dry-run");
+        assert_eq!(dry_global.matched, 1, "_global_ 只应匹配无项目记忆");
+
+        // 空项目名不得退化成"匹配所有无项目记忆"。
+        let empty = store
+            .archive_by_project("   ", None, 0, true)
+            .expect("空项目");
+        assert_eq!(empty.matched, 0, "空项目名应直接返回空报告");
+    }
+
+    /// v0.11.7：近重复归档——每组保留 importance 最高的副本，其余归档。
+    #[test]
+    fn archive_duplicates_keeps_best_copy() {
+        let (_dir, store) = make_store_with_threshold(0.99);
+        let base = "LRC 检索接口使用三路融合：关键词、深度语义与向量召回";
+        // 末尾标点不同 ⇒ 词集 Jaccard 略低于 0.99（不会被写入去重合并），
+        // 但字符二元组 Jaccard 仍 ≥ 0.85（应被判为近重复）。
+        let mut low = make_test_memory(&format!("{base}。"), MemoryType::Fact);
+        low.importance = Importance::new(2);
+        low.project = Some("proj".to_string());
+        let mut high = make_test_memory(base, MemoryType::Fact);
+        high.importance = Importance::new(9);
+        high.project = Some("proj".to_string());
+        let high_id = high.id.clone();
+        let mut mid = make_test_memory(&format!("{base}？"), MemoryType::Fact);
+        mid.importance = Importance::new(5);
+        mid.project = Some("proj".to_string());
+        for memory in [low, high, mid] {
+            store.remember(memory).expect("写入");
+        }
+        let mut distinct = make_test_memory(
+            "完全不同的另一条记忆：部署脚本使用 SSH 密钥",
+            MemoryType::Fact,
+        );
+        distinct.project = Some("proj".to_string());
+        store.remember(distinct).expect("写入");
+        // 另一项目内的同文副本：project 过滤不得误伤。
+        for (content, importance) in [(format!("{base}。"), 2), (base.to_string(), 9)] {
+            let mut memory = make_test_memory(&content, MemoryType::Fact);
+            memory.importance = Importance::new(importance);
+            memory.project = Some("other".to_string());
+            store.remember(memory).expect("写入");
+        }
+
+        let dry = store
+            .archive_duplicates(0.85, Some("proj"), false, 10, true)
+            .expect("dry-run");
+        assert_eq!(dry.matched, 2, "三条同文应归档两条");
+        assert_eq!(dry.archived, 0, "dry-run 不得归档");
+        assert!(
+            !dry.memory_ids.contains(&high_id),
+            "应保留 importance 最高的副本"
+        );
+
+        let done = store
+            .archive_duplicates(0.85, Some("proj"), false, 10, false)
+            .expect("归档");
+        assert_eq!(done.archived, 2);
+        let (all, total) = store.list_memories(&ListFilter::new()).expect("列出");
+        assert_eq!(
+            total, 4,
+            "应剩 proj 的高重要性副本、无关记忆，以及 other 项目的两条"
+        );
+        assert!(all.iter().any(|m| m.id == high_id), "高重要性副本必须保留");
+        assert_eq!(
+            all.iter()
+                .filter(|m| m.project.as_deref() == Some("other"))
+                .count(),
+            2,
+            "其他项目的近重复不得被本次 project 过滤误伤"
+        );
+    }
+
+    /// v0.11.7：按项目删除——dry-run 不写、真实删除后不可恢复，其他项目不受影响。
+    #[test]
+    fn delete_by_project_dry_run_then_permanent() {
+        use crate::memory_types::MemoryType;
+        let (_dir, store) = make_store_with_threshold(0.99);
+        for i in 0..2 {
+            let mut memory = make_test_memory(
+                &format!("待删除项目记忆 {i}：独立内容 {i}"),
+                MemoryType::Fact,
+            );
+            memory.project = Some("del_test".to_string());
+            store.remember(memory).expect("写入");
+        }
+        let mut keep = make_test_memory("保留项目记忆", MemoryType::Decision);
+        keep.project = Some("keep".to_string());
+        store.remember(keep).expect("写入");
+
+        let dry = store
+            .delete_by_project("del_test", None, 0, true)
+            .expect("dry-run");
+        assert_eq!(dry.matched, 2);
+        assert_eq!(dry.archived, 0, "dry-run 不得删除");
+        assert_eq!(
+            store.stats().expect("统计").total_memories,
+            3,
+            "dry-run 不得改变活跃库"
+        );
+
+        let done = store
+            .delete_by_project("del_test", None, 0, false)
+            .expect("删除");
+        assert_eq!(done.matched, 2);
+        assert_eq!(done.archived, 2);
+        let (all, total) = store.list_memories(&ListFilter::new()).expect("列出");
+        assert_eq!(total, 1, "只应保留其他项目");
+        assert_eq!(all[0].project.as_deref(), Some("keep"));
+    }
+
+    /// v0.11.7：重复合并——保留项合并 tags/entities，副本归档，正文不变。
+    #[test]
+    fn merge_duplicates_unions_metadata_and_archives_copies() {
+        use crate::memory_types::{EntityKind, EventEntity, Importance, MemoryType};
+        let (_dir, store) = make_store_with_threshold(0.99);
+        let base = "LRC 合并测试：检索接口使用三路融合";
+        let mut low = make_test_memory(&format!("{base}。"), MemoryType::Fact);
+        low.importance = Importance::new(2);
+        low.project = Some("merge_proj".to_string());
+        low.tags = vec!["low-tag".to_string()];
+        low.entities = vec![EventEntity::new("西湖", EntityKind::Place)];
+        let mut high = make_test_memory(base, MemoryType::Fact);
+        high.importance = Importance::new(9);
+        high.project = Some("merge_proj".to_string());
+        high.tags = vec!["high-tag".to_string()];
+        let high_id = high.id.clone();
+        let mut mid = make_test_memory(&format!("{base}？"), MemoryType::Fact);
+        mid.importance = Importance::new(5);
+        mid.project = Some("merge_proj".to_string());
+        mid.event_id = Some("event-merge-1".to_string());
+        mid.entities = vec![EventEntity::new("小美", EntityKind::Person)];
+        for memory in [low, high, mid] {
+            store.remember(memory).expect("写入");
+        }
+
+        let dry = store
+            .merge_duplicates(0.85, Some("merge_proj"), false, 10, true)
+            .expect("dry-run");
+        assert_eq!(dry.matched_groups, 1);
+        assert_eq!(dry.planned, 2);
+        assert_eq!(dry.merged, 0, "dry-run 不得归档");
+        assert_eq!(dry.groups[0].keeper_id, high_id, "应保留重要性最高的副本");
+
+        let done = store
+            .merge_duplicates(0.85, Some("merge_proj"), false, 10, false)
+            .expect("合并");
+        assert_eq!(done.merged, 2);
+        let (all, total) = store.list_memories(&ListFilter::new()).expect("列出");
+        assert_eq!(total, 1, "应只剩保留项");
+        let keeper = &all[0];
+        assert_eq!(keeper.id, high_id);
+        assert_eq!(keeper.content, base, "正文不得被改写");
+        assert_eq!(keeper.importance.value(), 9, "重要性取最大");
+        assert!(keeper.tags.contains(&"low-tag".to_string()));
+        assert!(keeper.tags.contains(&"high-tag".to_string()));
+        assert_eq!(keeper.entities.len(), 2, "实体应取并集");
+        assert_eq!(
+            keeper.event_id.as_deref(),
+            Some("event-merge-1"),
+            "保留项缺失 event_id 时应取副本的非空值"
+        );
+    }
+
+    /// v0.11.7：联想补全——只改 event/entity，不改正文；候选只列高价值缺项。
+    #[test]
+    fn annotate_memory_sets_event_and_entities_without_content_change() {
+        use crate::memory_types::{EntityKind, EventEntity, Importance, MemoryType};
+        let (_dir, store) = make_store_with_threshold(0.99);
+        let mut memory = make_test_memory("重要决策：采用方案甲", MemoryType::Decision);
+        memory.importance = Importance::new(9);
+        memory.project = Some("ann_proj".to_string());
+        let id = memory.id.clone();
+        let original_content = memory.content.clone();
+        store.remember(memory).expect("写入");
+
+        let candidates = store
+            .annotation_candidates(7, 10, Some("ann_proj"))
+            .expect("候选");
+        assert_eq!(candidates.len(), 1, "高价值缺项应进入候选");
+
+        let updated = store
+            .annotate_memory(
+                &id,
+                Some("task-ann-1"),
+                Some(&[
+                    EventEntity::new("小美", EntityKind::Person),
+                    EventEntity::new("西湖", EntityKind::Place),
+                ]),
+            )
+            .expect("补全")
+            .expect("应找到记忆");
+        assert_eq!(updated.content, original_content, "正文不得改变");
+        assert_eq!(updated.event_id.as_deref(), Some("task-ann-1"));
+        assert_eq!(updated.entities.len(), 2);
+
+        // 重复补同一个实体不得产生重复项。
+        let again = store
+            .annotate_memory(
+                &id,
+                None,
+                Some(&[EventEntity::new("小美", EntityKind::Person)]),
+            )
+            .expect("补全")
+            .expect("应找到记忆");
+        assert_eq!(again.entities.len(), 2, "实体应去重");
+        assert_eq!(
+            again.event_id.as_deref(),
+            Some("task-ann-1"),
+            "未提供 event_id 时不得覆盖原值"
+        );
+
+        let remaining = store
+            .annotation_candidates(7, 10, Some("ann_proj"))
+            .expect("候选");
+        assert!(remaining.is_empty(), "已补全的记忆不应再出现在候选");
+    }
+
+    /// v0.11.7：过期记忆不参与近重复检测，避免被选为 keeper 后归档活跃副本。
+    #[test]
+    fn near_duplicate_groups_excludes_expired() {
+        use crate::memory_types::MemoryType;
+        let (_dir, store) = make_store_with_threshold(0.99);
+        let base = "过期记忆不参与近重复检测：同一条内容";
+        let mut active = make_test_memory(base, MemoryType::Fact);
+        active.created_at = Utc::now();
+        let mut expired = make_test_memory(&format!("{base}。"), MemoryType::Fact);
+        expired.created_at = Utc::now() - Duration::days(10);
+        expired.ttl_days = Some(1);
+        for memory in [active, expired] {
+            store.remember(memory).expect("写入");
+        }
+
+        let report = store
+            .near_duplicate_groups(0.85, 10, 0, None, false)
+            .expect("报告");
+        assert_eq!(report.total, 1, "过期记忆不应进入检测范围");
+        assert!(report.groups.is_empty(), "只剩一条活跃记忆，不应有重复组");
+    }
+
     /// v0.11.1 数据治理：只归档旧格式洛书合成空壳，新格式与普通记忆不受影响。
     #[test]
     fn archive_legacy_synthesis_shells_only_matches_old_format() {

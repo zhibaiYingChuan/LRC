@@ -80,6 +80,10 @@
         <img src="/assets/icons/icon-health.svg" alt="">
         <span class="nav-item-text">系统状态</span>
       </a>
+      <a class="nav-item" data-tab="maintenance" data-tab-text="维护">
+        <img src="/assets/icons/icon-config.svg" alt="">
+        <span class="nav-item-text">维护</span>
+      </a>
     </nav>
   </aside>
 
@@ -419,6 +423,21 @@
           <button class="btn btn-outline btn-sm" id="btn-health-archive" type="button">归档过期记忆</button>
           <button class="btn btn-outline btn-sm" id="btn-health-backup" type="button">导出备份</button>
         </div>
+        <!-- v0.11.7：按项目归档与近重复清理（无需命令行，普通用户可直接操作） -->
+        <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--lrc-墨韵-200);display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <label for="health-project-select" style="color:var(--lrc-墨韵-600);">按项目归档：</label>
+          <select id="health-project-select" style="max-width:280px;padding:4px 8px;border:1px solid var(--lrc-墨韵-200);border-radius:6px;background:#fff;color:var(--lrc-墨韵-700);">
+            <option value="">正在读取项目…</option>
+          </select>
+          <button class="btn btn-outline btn-sm" id="btn-health-project-archive" type="button">归档该项目</button>
+          <span id="health-project-result" style="color:var(--lrc-墨韵-500);"></span>
+        </div>
+        <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <span style="color:var(--lrc-墨韵-600);">重复记忆：</span>
+          <button class="btn btn-outline btn-sm" id="btn-health-dups-check" type="button">检测</button>
+          <button class="btn btn-outline btn-sm" id="btn-health-dups-archive" type="button">归档多余副本</button>
+          <span id="health-dups-result" style="color:var(--lrc-墨韵-500);">每组保留重要性最高的一条</span>
+        </div>
         <div id="health-action-result" style="margin-top:8px;color:var(--lrc-墨韵-500);"></div>
         <details style="margin-top:10px;color:var(--lrc-墨韵-500);">
           <summary style="cursor:pointer;">这些指标是什么意思？什么时候需要维护？</summary>
@@ -427,6 +446,8 @@
             <li><b>洛书偏差</b>：9 维坐标偏离幻和约束的程度，越低越好；它反映编码结果的结构，不代表记忆内容有错。</li>
             <li><b>重新编码</b>：用当前编码器重算全部记忆的坐标与八卦。只有在你<b>更换过嵌入模型</b>或编码器版本后才会改变结果；编码器没变时重算不会提升评分。</li>
             <li><b>归档过期记忆</b>：把已过期的记忆移出检索范围（可在归档中恢复），不会删除原始内容。</li>
+            <li><b>按项目归档</b>：把某个项目的全部记忆移出检索范围（可在归档中恢复）。适合清理基准测试、临时试验或已结束的项目；执行前会先预览条数并二次确认。</li>
+            <li><b>重复记忆</b>：检测内容高度相似的记忆，归档多余副本，每组保留重要性最高的一条（可恢复）。近重复是近似结果，建议先「检测」再决定是否归档。</li>
             <li><b>导出备份</b>：把记忆、代码片段与归档一起导出为 JSON；建议在批量维护前先备份。</li>
           </ul>
         </details>
@@ -1852,6 +1873,101 @@
       </div>
     </div>
 
+  </section>
+
+  <!-- ========== 记忆库维护标签页（v0.11.7） ========== -->
+  <section class="tab-content" id="tab-maintenance">
+    <div class="section">
+      <div class="section-header" style="text-align: left;">
+        <h2 class="section-title"><img src="/assets/icons/icon-config.svg" alt="" width="24" height="24" style="vertical-align:middle; margin-right: 10px;"> 记忆库维护</h2>
+        <p class="section-subtitle">所有批量操作都会先备份、再 dry-run 预览；默认归档（可恢复），删除与合并需要二次确认。</p>
+      </div>
+    </div>
+
+    <div class="section" style="display:grid;gap:16px;">
+      <!-- 1. 项目级清理 -->
+      <div class="card">
+        <div class="card-title"><img src="/assets/icons/icon-project.svg" alt="" width="18" height="18"> 项目级清理</div>
+        <p class="text-sm text-dim mb-4">按项目把记忆移出活跃库。默认归档（可在归档中恢复）；永久删除不可恢复，必须输入项目名确认。</p>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <select id="maint-project-select" style="min-width:260px;padding:6px 8px;border:1px solid var(--lrc-墨韵-200);border-radius:6px;background:#fff;color:var(--lrc-墨韵-700);">
+            <option value="">正在读取项目…</option>
+          </select>
+          <button class="btn btn-outline btn-sm" id="maint-project-preview" type="button">预览</button>
+          <button class="btn btn-outline btn-sm" id="maint-project-archive" type="button">归档</button>
+          <button class="btn btn-outline btn-sm" id="maint-project-delete" type="button" style="color:var(--lrc-朱砂-500,#b23a2f);border-color:var(--lrc-朱砂-500,#b23a2f);">永久删除</button>
+        </div>
+        <div id="maint-project-result" class="text-sm" style="margin-top:8px;color:var(--lrc-墨韵-500);"></div>
+      </div>
+
+      <!-- 2. 重复检测 -->
+      <div class="card">
+        <div class="card-title"><img src="/assets/icons/icon-delete.svg" alt="" width="18" height="18"> 重复检测</div>
+        <p class="text-sm text-dim mb-4">近重复是近似结果。归档会每组保留一条；合并只合并标签/实体/来源，<b>不重写正文</b>，其余副本归档。</p>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <button class="btn btn-outline btn-sm" id="maint-dups-check" type="button">检测</button>
+          <button class="btn btn-outline btn-sm" id="maint-dups-archive" type="button">归档多余副本</button>
+          <button class="btn btn-outline btn-sm" id="maint-dups-merge" type="button">合并元数据</button>
+        </div>
+        <div id="maint-dups-result" class="text-sm" style="margin-top:8px;color:var(--lrc-墨韵-500);">尚未检测。</div>
+        <div id="maint-dups-list" style="margin-top:8px;"></div>
+      </div>
+
+      <!-- 3. 旧合成空壳 -->
+      <div class="card">
+        <div class="card-title"><img src="/assets/icons/icon-crystallization.svg" alt="" width="18" height="18"> 旧合成空壳</div>
+        <p class="text-sm text-dim mb-4">旧格式洛书合成只有标题、没有成员内容预览，召回时是零信息噪声。归档可恢复。</p>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <button class="btn btn-outline btn-sm" id="maint-legacy-preview" type="button">预览</button>
+          <button class="btn btn-outline btn-sm" id="maint-legacy-archive" type="button">一键归档</button>
+        </div>
+        <div id="maint-legacy-result" class="text-sm" style="margin-top:8px;color:var(--lrc-墨韵-500);"></div>
+      </div>
+
+      <!-- 4. 联想覆盖 -->
+      <div class="card">
+        <div class="card-title"><img src="/assets/icons/icon-bagua.svg" alt="" width="18" height="18"> 联想覆盖</div>
+        <p class="text-sm text-dim mb-4">event/entity 是联想的两条记录层通道。只给高价值记忆补全，不做全库回填；系统不自动推断。</p>
+        <div id="maint-coverage" class="text-sm" style="color:var(--lrc-墨韵-600);">正在读取覆盖率…</div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;">
+          <button class="btn btn-outline btn-sm" id="maint-ann-refresh" type="button">刷新候选</button>
+        </div>
+        <div id="maint-ann-status" class="text-sm" style="margin-top:8px;color:var(--lrc-墨韵-500);"></div>
+        <div id="maint-ann-list" style="margin-top:8px;"></div>
+        <div id="maint-ann-editor" style="display:none;margin-top:10px;padding:10px;border:1px dashed var(--lrc-墨韵-200);border-radius:8px;">
+          <div class="text-sm" style="margin-bottom:6px;color:var(--lrc-墨韵-600);">补全：<span id="maint-ann-target"></span></div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <input id="maint-ann-event" type="text" placeholder="event_id（可选）" style="flex:1;min-width:180px;padding:6px 8px;border:1px solid var(--lrc-墨韵-200);border-radius:6px;">
+            <input id="maint-ann-entities" type="text" placeholder="实体，如 小美:person, 西湖:place" style="flex:2;min-width:240px;padding:6px 8px;border:1px solid var(--lrc-墨韵-200);border-radius:6px;">
+            <button class="btn btn-primary btn-sm" id="maint-ann-save" type="button">保存</button>
+            <button class="btn btn-outline btn-sm" id="maint-ann-cancel" type="button">取消</button>
+          </div>
+          <div id="maint-ann-result" class="text-sm" style="margin-top:6px;color:var(--lrc-墨韵-500);"></div>
+        </div>
+      </div>
+
+      <!-- 5. 调节器 -->
+      <div class="card">
+        <div class="card-title"><img src="/assets/icons/icon-health.svg" alt="" width="18" height="18"> 调节器</div>
+        <p class="text-sm text-dim mb-4">冻结后自动调节会停止。解冻只清冻结状态；完整重置会同时清空漂移/振荡/步长/耦合，但不会修复根因。</p>
+        <div id="maint-regulator" class="text-sm" style="color:var(--lrc-墨韵-600);">正在读取调节器状态…</div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;">
+          <button class="btn btn-outline btn-sm" id="maint-reg-unfreeze" type="button">解冻</button>
+          <button class="btn btn-outline btn-sm" id="maint-reg-reset" type="button">完整重置</button>
+        </div>
+        <div id="maint-reg-result" class="text-sm" style="margin-top:8px;color:var(--lrc-墨韵-500);"></div>
+      </div>
+
+      <!-- 6. 版本检查 -->
+      <div class="card">
+        <div class="card-title"><img src="/assets/icons/icon-info.svg" alt="" width="18" height="18"> 版本检查</div>
+        <p class="text-sm text-dim mb-4">CLI 与 daemon 版本不一致时，可能出现“命令存在但行为不同”。这里只提示，不自动升级。</p>
+        <div id="maint-version" class="text-sm" style="color:var(--lrc-墨韵-600);">正在检查版本…</div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;">
+          <button class="btn btn-outline btn-sm" id="maint-version-refresh" type="button">重新检查</button>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- ========== 设置标签页 ========== -->

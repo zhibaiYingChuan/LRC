@@ -61,6 +61,56 @@ pub struct ArchiveByTagReport {
     pub memory_ids: Vec<String>,
 }
 
+/// 按项目批量删除的结果（v0.11.7 / 记忆库维护）。
+///
+/// 与 [`ArchiveByTagReport`] 同形，便于前端复用同一套预览/确认逻辑。
+/// 删除**不可恢复**，调用方必须先 `dry_run` 并做二次确认。
+pub type DeleteByProjectReport = ArchiveByTagReport;
+
+/// 近重复合并中的一组（v0.11.7 / 记忆库维护）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeDuplicateGroup {
+    /// 保留的记忆 ID
+    pub keeper_id: String,
+    /// 被合并（归档）的副本 ID
+    pub merged_ids: Vec<String>,
+    /// 组内最高相似度
+    pub similarity: f32,
+}
+
+/// 近重复合并报告（v0.11.7 / 记忆库维护）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeDuplicatesReport {
+    /// 命中的组数
+    pub matched_groups: usize,
+    /// 计划合并（归档）的副本数（dry_run 时也给出）
+    pub planned: usize,
+    /// 实际归档数（`dry_run` 恒为 0）
+    pub merged: usize,
+    /// 每组的保留/合并明细
+    pub groups: Vec<MergeDuplicateGroup>,
+    /// 将被归档的副本 ID（供预览/审计）
+    pub memory_ids: Vec<String>,
+}
+
+/// 联想补全候选（v0.11.7 / 记忆库维护）。
+///
+/// 只列**高价值且缺 event/entity** 的记忆，供用户在维护页手动补全；
+/// 系统不做自动推断（"两条记忆是否同一次经历"只有知情者能判断）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnnotationCandidate {
+    pub id: String,
+    /// 内容预览（最多 200 字符）
+    pub content: String,
+    pub project: Option<String>,
+    pub memory_type: String,
+    pub importance: u8,
+    pub has_event: bool,
+    pub has_entities: bool,
+    /// RFC3339 时间字符串（前端直接展示）
+    pub created_at: String,
+}
+
 /// 由检索结果**联想补全**出的一条记忆（v0.9.8）
 ///
 /// 与 [`MemoryAssociation`] 的区别：后者描述"某条记忆的关联"（详情页用），
