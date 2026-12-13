@@ -36,7 +36,7 @@ AI 本身不会跨会话记住这些；LRC 就是给它补上这块记忆。
 
 安装后打开 LRC Desktop：
 
-1. 首次启动会自动下载**本地语义模型**（约 100~400MB，默认走国内镜像），下载完即可使用。
+1. 首次启动会自动下载**本地语义模型**（默认轻量模型约 80–100MB；可选高精度模型约 400MB，默认走国内镜像），下载完即可使用。
 2. 在「仪表盘」看记忆概览；在「设置」配置模型与 AI 工具接入。
 3. 在「信任中心」备份、导出、导入你的记忆库。
 
@@ -106,7 +106,7 @@ lrc search "MemoryStore"
 
 约定：
 
-- 所有命令支持 `--json`（稳定 schema）与 `--base <URL>`（默认自动探测 3099–3118）。
+- 所有命令支持 `--json`（稳定 schema）与 `--base <URL>`；未显式指定时，CLI 会从 3099 起自动探测已运行实例的相邻端口。
 - 退出码：`0` 成功、`1` 一般错误、`2` 参数错误、`3` daemon 不可用、`4` 超时、`5` 无结果。
 - `forget` / `purge-archived` 等破坏性命令必须显式加 `--yes`，且不会隐式拉起新实例。
 
@@ -142,7 +142,7 @@ http://127.0.0.1:3099/mcp
 
 ### 记忆
 
-- **多种类型**：事实、偏好、决策、代码上下文、对话、经历。
+- **多种类型**：事实、偏好、决策、代码上下文、对话、经历、结晶知识（合成记忆），共 7 类。
 - **共同经历**：用 `event_id` 把同一次经历产生的多条记忆串起来，即使内容不相似也能互相关联。
 - **实体**：记录人、地、时、物，作为关联与提问的锚点。
 - **过期与归档**：可为记忆设置存活天数；过期后默认不再出现在检索与列表中，
@@ -245,12 +245,19 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 |---|---|
 | `memories.json` + `memories.journal.jsonl` | 记忆基文件与追加日志 |
 | `archive.json` | 归档记忆 |
-| `chunks.json` | 代码片段索引 |
+| `chunks.json` | 持久层与备份/导出兼容的代码片段文件，**并非每次索引都会生成**；当前主检索索引在内存中重建 |
 | `audit.jsonl` | 审计日志（哈希链） |
 | `feedback.jsonl` | 反馈记录 |
 | `backups/` | 本地备份快照（最多 4 份） |
 
 自定义数据目录：桌面端开发模式或 `code-memory-server --data-dir <路径>`。
+
+桌面端与 LLM 的 `config.json` **不在记忆数据目录**：Windows 位于
+`%APPDATA%\LoongRecall\config.json`，Linux 位于 `~/.config/LoongRecall/config.json`，
+macOS 位于 `~/Library/Application Support/LoongRecall/config.json`。
+嵌入模型选择单独保存在 `~/.lrc/config.toml`；模型文件位于 `~/.loong-recall/models/`。
+上表列出的是可能出现的数据文件，并非所有文件都会在每台机器上生成。
+目录结构以 [`src/data_dir.rs`](src/data_dir.rs) 的模块注释为准。
 
 ---
 
@@ -277,7 +284,7 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 `http://127.0.0.1:3099/mcp`；开发模式端口可能是 3111。
 
 **端口被占用？**
-桌面端默认 3099，开发模式 3111；CLI 会在 3099–3118 内自动探测已运行实例。
+桌面端默认 3099，开发模式可能使用 3111；CLI 与桌面端会从 3099 起自动探测相邻端口上的已运行实例（具体扫描范围以各自实现为准）。服务端默认严格绑定 3099，只有显式设置 `LRC_PORT_AUTO=1` 才自动顺延端口。
 
 ---
 
@@ -320,9 +327,26 @@ python eval/longmemeval/scripts/run_fast_232.py --exe target/release/code-memory
 - [基准数据（v0.10.3）](docs/BENCHMARK_v0.10.3.md)
 - [更新日志](CHANGELOG.md)
 
+### 文档口径约定
+
+README 与用户指南优先写用法和结论；易漂移的路径、枚举、工具数量与构建版本不单独维护副本，
+以代码或运行时接口为准：
+
+| 事实 | 单一来源 |
+|---|---|
+| 数据目录与锁文件布局 | [`src/data_dir.rs`](src/data_dir.rs)；服务端实际加锁位置见 [`src/bin/server.rs`](src/bin/server.rs) |
+| 记忆类型 | `MemoryType::valid_values()`（[`src/memory_types.rs`](src/memory_types.rs)） |
+| MCP 工具清单 | 运行时 `tools/list`（[`src/server.rs`](src/server.rs)） |
+| 可选语义模型及体积 | [`src/model_ids.rs`](src/model_ids.rs) |
+| Rust/CI 固定版本 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 的 `RUST_VERSION` |
+
 ---
 
 ## 许可证
 
-- 外壳与前端：[Apache 2.0](LICENSE_CODE)
-- 核心引擎：[DaoTi Research License](LICENSE)
+本项目采用分层许可，不能整体称为单一的「开源许可证」：
+
+- **外壳、前端、存储及公开层代码**：[Apache 2.0](LICENSE_CODE)。
+- **核心检索/编码引擎**：[DaoTi Research License](LICENSE)。自 2026-10-30 起，
+  受保护源码已迁入私有 `LRC-core` 仓库，公开仓库不再提供其完整源码；
+  官方安装包与发布产物包含经许可分发的编译二进制。研究、非商业使用及再分发边界以 LICENSE 原文为准。

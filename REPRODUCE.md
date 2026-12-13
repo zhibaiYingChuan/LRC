@@ -10,7 +10,7 @@
 | 项 | 要求 |
 |---|---|
 | OS | Windows / macOS / Linux（主入口为 Python；Windows 可选用 PowerShell 别名） |
-| Rust | 1.99.0（与发布流水线一致） |
+| Rust | 1.99.0（当前固定版本；以 `.github/workflows/ci.yml` 中的 `RUST_VERSION` 为准） |
 | Python | 3.10+，仅标准库 + `numpy` |
 | 磁盘 | ≥ 1.5GB（数据集 277MB + 数据目录 + 二进制） |
 | 内存 | ≥ 8GB（3 分片 × sidecar） |

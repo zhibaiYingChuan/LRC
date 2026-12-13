@@ -8,21 +8,34 @@
 //! 数据目录结构（V2）：
 //!   ~/.loong-recall/
 //!   ├── projects/
-//!   │   ├── {sha256_fingerprint}/    # 项目A
+//!   │   ├── {fingerprint}/           # 项目A：SHA-256 前 16 个十六进制字符
 //!   │   │   └── data/
 //!   │   │       ├── memories.json
 //!   │   │       ├── chunks.json
 //!   │   │       └── archive.json
-//!   │   └── {sha256_fingerprint}/    # 项目B
+//!   │   └── {fingerprint}/           # 项目B
 //!   │       └── data/
 //!   ├── global/                      # --global 模式
-//!   │   └── data/
-//!   ├── config.json                  # 全局配置
+//!   │   └── data/                    # 记忆数据与运行时单例锁
 //!   ├── exports/                     # 导出文件存放
-//!   └── .lrc.lock                    # 全局服务锁（V2 移至根目录）
+//!   ├── .lrc.lock                    # 旧版根目录锁可能残留；当前不在此加锁
+//!
+//! 树中文件按需生成，不代表每次索引都会创建 `chunks.json`。
+//!
+//! 注意：`config.json` 不在此目录。它由 `crate::config::LrcConfig::get_config_path`
+//! 按平台保存于 `%APPDATA%\LoongRecall\`（Windows）、
+//! `~/.config/LoongRecall/`（Linux）或 `~/Library/Application Support/LoongRecall/`
+//! （macOS）；`~/.lrc/config.toml` 则只保存嵌入模型选择，三者用途不同。
+//!
+//! 当前服务端在实际 `data_path` 内获取单例锁，即 `global/data/.lrc.lock` 或
+//! `projects/{fingerprint}/data/.lrc.lock`；不是 `~/.loong-recall/.lrc.lock`。
+//! 旧版本或异常退出可能在根目录留下 `.lrc.lock`，不能仅凭该文件存在判断实例在运行；
+//! 应核对锁内 PID、实际进程与 `/health`。
+//! [`DataDir::global_lock_path`] 当前仅测试使用，不代表启动流程读取根目录锁。
+//! `data_path` 的具体选择以 `src/bin/server.rs` 的启动分支为准。
 //!
 //! 核心能力:
-//!   1. 获取 LRC 根目录 (~/.loong-recall/)
+//!   1. 获取 LRC 数据根目录 (~/.loong-recall/)
 //!   2. 根据项目指纹计算数据目录
 //!   3. 支持 --global 模式、--data-dir 覆盖、--db-path 兼容
 //!   4. 自动创建必要的子目录
@@ -257,10 +270,12 @@ impl DataDir {
         Ok(dir)
     }
 
-    /// 获取全局锁文件路径（V2 移至根目录）
+    /// 获取旧版全局锁文件辅助路径：`~/.loong-recall/.lrc.lock`
     ///
-    /// 锁文件路径：~/.loong-recall/.lrc.lock
-    /// v0.9.0 开发模式隔离：开发模式下使用独立的锁文件 .lrc-dev.lock
+    /// 注意：当前服务端启动时在实际 `data_path` 内调用 `SingletonLock::acquire`，
+    /// 现行锁文件是 `{data_path}/.lrc.lock`（全局模式即 `global/data/.lrc.lock`）。
+    /// 本方法当前仅测试使用，不代表启动流程读取根目录锁；根目录旧锁也可能残留。
+    /// v0.9.0 开发模式隔离：开发模式下使用独立的锁文件 `.lrc-dev.lock`。
     pub fn global_lock_path(&self) -> PathBuf {
         let is_dev = std::env::var("LRC_DEV_MODE").is_ok();
         if is_dev {

@@ -676,10 +676,13 @@ pub async fn wait_for_shutdown_signal() {
 
 /// 推导零配置默认值 — 让用户打开仓库就能直接用，不需要手动传参数
 ///
-/// 优先级:
-///   1. 环境变量 LRC_* （显式配置）
-///   2. 全局配置文件 ~/.lrc/config.toml
-///   3. 智能默认值（当前工作目录、默认端口等）
+/// 本函数的优先级：
+///   1. 显式 CLI 参数；LLM API 还支持 `LRC_LLM_API` 环境变量
+///   2. 智能默认值（当前工作目录、默认端口等）
+///
+/// 端口是否自动顺延由 `src/bin/server.rs` 根据 `LRC_PORT_AUTO` 单独决定。
+/// `~/.lrc/config.toml` 仅由 `engine::model_resolver` 用于选择嵌入模型，
+/// **不参与**这里的端口、数据目录或 LLM 配置推导。
 pub struct DefaultConfig {
     pub src_dir: String,
     pub data_dir: String,

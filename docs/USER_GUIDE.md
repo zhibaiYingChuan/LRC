@@ -46,15 +46,17 @@ AI 回复："（根据记忆 #3）你之前选择了 PostgreSQL，原因是需�
 
 | 平台 | 安装包文件名 |
 |------|------------|
-| Windows | `lrc-desktop-v0.9.10-windows-x86_64-setup.exe` |
-| macOS | `lrc-desktop-v0.9.10-macos-arm64.dmg` |
-| Linux | `lrc-desktop-v0.9.10-linux-amd64.deb` 或 `...-linux-x86_64.AppImage` |
+| Windows | `lrc-desktop-v<版本>-windows-x86_64-setup.exe` |
+| macOS | `lrc-desktop-v<版本>-macos-arm64.dmg` |
+| Linux | `lrc-desktop-v<版本>-linux-amd64.deb` 或 `...-linux-x86_64.AppImage` |
 
-> ⚠️ **注意区分**：Release 里形如 `lrc-v0.9.10-windows-x86_64.exe` 的文件是 **CLI 命令行工具**（供脚本调用），**不是安装包**，双击无法安装。安装请认准 `lrc-desktop-*` 开头的文件名。
+> 版本号以 [Releases 页面](https://github.com/zhibaiYingChuan/LRC/releases) 的最新 tag 为准，避免文档中的固定版本号过期。
+>
+> ⚠️ **注意区分**：Release 里形如 `lrc-cli-v<版本>-windows-x86_64.exe` 的文件是 **CLI 命令行工具**（供脚本调用），`lrc-v<版本>-*` 是 **sidecar 服务程序**，二者都不是桌面安装包，双击无法完成安装。安装请认准 `lrc-desktop-*` 开头的文件名。
 
 双击安装并启动，桌面端会自动完成所有配置：**检测 AI 工具 → 写入 MCP 配置 → 写入 AI 规则文件**。完成后重启 IDE 即可使用。
 
-> 💡 **安装包为什么只有几 MB？** 是设计使然——语义模型按需下载（首次约 100~400MB，自动走国内镜像）；**独立的道体推演服务**（`daoti_daemon` / `daoti_assoc`，非本仓库代码）不随包分发。（注意：`src/engine/` 下的**道体源码**属功能必需，**随包编译分发**——两者不是一回事。）详见 [README 的道体边界说明](../README.md)。
+> 💡 **安装包为什么只有几 MB？** 是设计使然——语义模型按需下载（默认轻量模型约 80–100MB；可选高精度模型约 400MB，自动走国内镜像）；**独立的道体推演服务**（`daoti_daemon` / `daoti_assoc`，非本仓库代码）不随包分发。核心引擎源码位于私有 `LRC-core` 仓库，随安装包提供编译产物；这与独立的道体推演服务不是一回事。详见 [README 的许可证说明](../README.md#许可证)。
 
 ---
 
@@ -208,8 +210,10 @@ cargo build --release --features server,ml     # 含 Smart Match（离线语义�
 
 | 系统语言 | 模型 | 维度 | 体积 |
 |---------|------|------|------|
-| 中文环境 | `BAAI/bge-small-zh` | 512 维 | 约 95MB |
+| 中文环境（默认） | `BAAI/bge-small-zh-v1.5` | 512 维 | 约 95MB |
 | 其他语言 | `sentence-transformers/all-MiniLM-L6-v2` | 384 维 | 约 80MB |
+
+这里的“默认”指未做过模型选择时的推荐值；本机当前实际使用的模型以 `~/.lrc/config.toml` 的 `model_id` 和「设置」页显示为准。
 
 下载策略：**国内镜像优先**（HfMirror → ModelScope）→ 断点续传 → 失败按 2s/4s/8s 指数退避重试 3 次 → 仍失败则**降级到 TF-IDF** 保证基础功能可用。
 
@@ -263,13 +267,21 @@ code-memory-server --src-dir ./src --stdio \
 | 模式 | 数据位置 | 适用 |
 |------|---------|------|
 | 全局模式（桌面端默认） | `~/.loong-recall/global/data/` | 跨项目共享记忆 |
-| 项目指纹模式 | `~/.loong-recall/projects/{指纹}/data/` | 按项目隔离 |
+| 项目指纹模式 | `~/.loong-recall/projects/{指纹}/data/` | 按项目隔离；指纹为 SHA-256 前 16 个十六进制字符 |
+
+桌面端与 LLM 的 `config.json` 单独存放：
+
+- Windows：`%APPDATA%\LoongRecall\config.json`
+- Linux：`~/.config/LoongRecall/config.json`
+- macOS：`~/Library/Application Support/LoongRecall/config.json`
+
+嵌入模型选择保存在 `~/.lrc/config.toml`（不是上述 `config.json`）；模型文件默认位于 `~/.loong-recall/models/`。
 
 ### 隐私承诺
 
 - 数据不出本地，所有编码、检索、合成均在本地完成
 - 不收集遥测、不埋点、不上报
-- 源代码索引驻留内存，不写磁盘
+- 代码关键词检索索引驻留内存，执行项目代码索引时扫描构建；持久层及备份/导出兼容 `chunks.json`，但当前主索引流程不会自动生成它，因此该文件并非必然存在
 - 加密混淆存储 + **哈希链防篡改审计** + 完整性封印验证
 - 仅在配置 LLM 时，查询文本（**非源代码**）会发送到你的 LLM API
 
@@ -287,9 +299,11 @@ code-memory-server --src-dir ./src --stdio \
 |------|------|------|
 | **代码搜索** | `search_code` `codebase_stats` | 关键词定位代码、查看索引状态 |
 | **记忆管理** | `remember` `batch_remember` `recall` `forget` `update_memory` `list_memories` `memory_stats` `archive` `correct_memory` `recall_enhanced` | 写入、批量写入、检索、删除、更新、列表、统计、归档、修正、增强检索 |
+| **任务沉淀** | `absorb` | 任务结束后过滤噪声、去重并沉淀结论 |
+| **联想** | `associations` `association_graph` | 查看直接关联 / 多跳联想图 |
 | **系统监控** | `system_health` | 查看系统健康状态 |
 
-> 实际工具数量与名称以运行中的 `tools/list` 返回为准。
+以上为当前公开的 16 个工具；实际数量与名称以运行中的 `tools/list` 返回为准。
 
 ### 手动配置 MCP（CLI 用户）
 
@@ -391,7 +405,7 @@ rustup update stable
 
 ### 端口被占用？
 
-LRC 支持端口自适应（会自动尝试 `3099-3198` 范围）。也可手动指定：`code-memory-server --src-dir ./src --port 3098`。查找占用：`netstat -ano | findstr :3099`。
+LRC 默认使用 `3099`。桌面端和 CLI 会从 `3099` 起自动探测相邻端口上的已运行实例，具体扫描范围以各自实现为准；服务端默认严格绑定 `3099`，只有显式设置 `LRC_PORT_AUTO=1` 才自动顺延。也可手动指定：`code-memory-server --src-dir ./src --port 3098`。查找占用：`netstat -ano | findstr :3099`。
 
 ### IDE 中 MCP 图标灰色 / 不显示？
 
