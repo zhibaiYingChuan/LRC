@@ -38,6 +38,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCS_ALLOW = {
     "docs/BENCHMARK_v0.10.3.md",
     "docs/HEALTH_SCORE.md",
+    "docs/MCP_DIRECTORY_SUBMISSION.md",
     "docs/OFFLINE_MODEL_GUIDE.md",
     "docs/USER_GUIDE.md",
     "docs/USE_CASES.md",
