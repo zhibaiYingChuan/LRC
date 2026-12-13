@@ -118,7 +118,35 @@ LRC 的 sidecar 暴露标准 MCP 端点：
 http://127.0.0.1:3099/mcp
 ```
 
-把该地址配置到支持 MCP 的 AI 工具中，即可使用以下 16 个工具：
+**配置方式一：HTTP 直连**（适用于支持 remote / URL 型 MCP 的客户端）
+
+```json
+{
+  "mcpServers": {
+    "loong-recall": {
+      "url": "http://127.0.0.1:3099/mcp"
+    }
+  }
+}
+```
+
+**配置方式二：stdio 桥接**（Claude Desktop、Cursor 等只认 stdio 的客户端用这个）
+
+```json
+{
+  "mcpServers": {
+    "loong-recall": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://127.0.0.1:3099/mcp"]
+    }
+  }
+}
+```
+
+> 两种方式的前提是 sidecar 已在运行（`lrc daemon start`，或桌面端已启动）。
+> `mcp-remote` 是社区维护的桥接器，首次运行会自动下载，需要 Node.js 18+。
+
+配置完成后，可使用以下 16 个工具：
 
 | 工具 | 用途 |
 |---|---|
