@@ -115,18 +115,16 @@ pub fn export_memories(
         )));
     }
 
-    // 读取记忆数据
-    let memories_path = data_path.join("memories.json");
-    let memories: serde_json::Value = if memories_path.exists() {
-        let content = fs::read_to_string(&memories_path)
-            .map_err(|e| LrcError::io(format!("读取 memories.json 失败: {}", e)))?;
-        // 存在但解析失败 ⇒ 报错中止，绝不静默导出空数组（否则用户拿到"成功但为空"的假导出）
-        serde_json::from_str(&content).map_err(|e| {
-            LrcError::parse(format!("解析 memories.json 失败（文件可能损坏）: {}", e))
-        })?
-    } else {
-        serde_json::json!([])
-    };
+    // 读取记忆数据：**必须合并追加日志**。
+    // 增量写入在日志压实前只存在于 `memories.journal.jsonl`，直接读基文件会让
+    // 导出静默漏掉最近的全部新记忆，而用户会把导出文件当作完整备份。
+    let memories = serde_json::Value::Array(
+        crate::persistence::json::load_memories_json_with_journal(data_path).map_err(|e| {
+            LrcError::parse(format!(
+                "读取记忆数据失败（memories.json 或日志可能损坏）: {e}"
+            ))
+        })?,
+    );
 
     // 读取代码片段
     let chunks_path = data_path.join("chunks.json");
@@ -286,6 +284,12 @@ pub fn import_memories(
         .ensure()
         .map_err(|e| LrcError::io(format!("创建数据目录失败: {}", e)))?;
 
+    // 整库重写 + 作废日志必须与增量追加共用同一把跨进程写锁：
+    // 否则并发写入者在本函数读完合并基准之后、删日志之前追加的那批记忆，
+    // 既不在新基文件里、也随日志一起被作废 ⇒ 已确认写入的数据永久丢失。
+    let _write_guard = crate::persistence::json::acquire_write_guard_in(data_path)
+        .map_err(|e| LrcError::io(format!("获取写入互斥失败: {}", e)))?;
+
     // ═══ v0.9.11（G5 / CR-38）：先**全部序列化**，再**逐文件原子写入** ═══
     //
     // 修前有两个层次的问题：
@@ -323,10 +327,14 @@ pub fn import_memories(
     let mut pending: Vec<(std::path::PathBuf, String)> = Vec::new();
 
     if memory_count > 0 {
-        let merged = merge_arrays(
-            &read_array(&data_path.join("memories.json"))?,
-            &export_data.memories,
+        // 合并基准必须包含日志中的增量：否则导入后作废旧日志，
+        // 尚未压实的新记忆既没进合并结果、也没了日志，等于永久丢失。
+        let existing_memories = serde_json::Value::Array(
+            crate::persistence::json::load_memories_json_with_journal(data_path).map_err(|e| {
+                LrcError::parse(format!("读取现有记忆（memories.json 或日志）失败: {e}"))
+            })?,
         );
+        let merged = merge_arrays(&existing_memories, &export_data.memories);
         let payload = serde_json::to_string_pretty(&merged)
             .map_err(|e| LrcError::parse(format!("序列化合并后的记忆数据失败: {}", e)))?;
         pending.push((data_path.join("memories.json"), payload));
@@ -356,6 +364,13 @@ pub fn import_memories(
     for (path, payload) in &pending {
         crate::atomic_file::write_atomic(path, payload.as_bytes())
             .map_err(|e| LrcError::io(format!("写入 {} 失败: {}", path.display(), e)))?;
+    }
+
+    // 记忆基文件已被整库重写 ⇒ 必须清空/作废旧日志。
+    // 否则下次启动 `replay_journal` 会用导入前的旧条目覆盖刚导入的新版本，
+    // 并回放旧墓碑，导入结果被静默部分撤销。
+    if memory_count > 0 {
+        crate::persistence::json::invalidate_journal_after_rewrite(data_path);
     }
 
     // 计数在**写入成功后**才置位（修前在写之前就赋值，失败时会给出误导性的"已导入"）
@@ -627,6 +642,58 @@ mod tests {
         // 验证数据已导入
         assert!(target_path.join("memories.json").exists());
         assert!(target_path.join("chunks.json").exists());
+    }
+
+    /// P0 回归：导入的合并基准必须包含 journal 中尚未压实的增量。
+    ///
+    /// 修前先用基文件合并、随后作废 journal ⇒ 只存在于日志里的新记忆
+    /// 既没进导入结果、也没了日志，等于永久丢失。
+    #[test]
+    fn test_import_preserves_journal_only_memories() {
+        let tmp = tempfile::TempDir::new().expect("临时目录");
+        let data_path = tmp.path().join("data");
+        fs::create_dir_all(&data_path).unwrap();
+        fs::write(
+            data_path.join("memories.json"),
+            r#"[{"id":"base","content":"基文件"}]"#,
+        )
+        .unwrap();
+        fs::write(
+            data_path.join("memories.journal.jsonl"),
+            "{\"id\":\"journal-only\",\"content\":\"只在日志\"}\n",
+        )
+        .unwrap();
+
+        let export_path = tmp.path().join("import.json");
+        fs::write(
+            &export_path,
+            serde_json::json!({
+                "version": "2.0",
+                "exported_at": "2026-01-01T00:00:00Z",
+                "source": "project",
+                "memories": [{"id": "from-import", "content": "导入"}],
+                "chunks": [],
+                "archive": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dd = DataDir::for_custom(data_path.to_string_lossy().as_ref());
+        import_memories(&export_path, &dd, false).expect("导入应成功");
+
+        let merged = crate::persistence::json::load_memories_json_with_journal(&data_path)
+            .expect("读取合并结果");
+        let ids: Vec<&str> = merged
+            .iter()
+            .filter_map(|value| value.get("id").and_then(|id| id.as_str()))
+            .collect();
+        assert!(ids.contains(&"base"), "基文件记忆必须保留");
+        assert!(
+            ids.contains(&"journal-only"),
+            "日志中的未压实记忆不得被导入丢掉"
+        );
+        assert!(ids.contains(&"from-import"), "导入的记忆必须写入");
     }
 
     /// 测试: 导入 dry_run 模式

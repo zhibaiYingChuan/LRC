@@ -311,6 +311,12 @@ macOS 位于 `~/Library/Application Support/LoongRecall/config.json`。
 确认 sidecar 正在运行（`lrc doctor` 或桌面端已启动），地址为
 `http://127.0.0.1:3099/mcp`；开发模式端口可能是 3111。
 
+**Docker 部署为什么启动失败或数据接口 401？**
+容器以 `0.0.0.0` 监听，服务按设计**强制要求** `LRC_API_TOKEN`；未设置时
+`docker-compose` 会直接报错。设置后所有 `/v1` 请求都必须携带
+`Authorization: Bearer <token>`；内置仪表盘不会自动附带该头，因此容器部署下
+请通过带鉴权的 API 客户端访问，或在前置反向代理中统一注入鉴权。
+
 **端口被占用？**
 桌面端默认 3099，开发模式可能使用 3111；CLI 与桌面端会从 3099 起自动探测相邻端口上的已运行实例（具体扫描范围以各自实现为准）。服务端默认严格绑定 3099，只有显式设置 `LRC_PORT_AUTO=1` 才自动顺延端口。
 
@@ -375,6 +381,6 @@ README 与用户指南优先写用法和结论；易漂移的路径、枚举、�
 本项目采用分层许可，不能整体称为单一的「开源许可证」：
 
 - **外壳、前端、存储及公开层代码**：[Apache 2.0](LICENSE_CODE)。
-- **核心检索/编码引擎**：[DaoTi Research License](LICENSE)。自 2026-10-30 起，
-  受保护源码已迁入私有 `LRC-core` 仓库，公开仓库不再提供其完整源码；
-  官方安装包与发布产物包含经许可分发的编译二进制。研究、非商业使用及再分发边界以 LICENSE 原文为准。
+- **核心检索/编码引擎**：[DaoTi Research License](LICENSE)。源码随本仓库公开于
+  [`core/lrc-algo/`](core/lrc-algo/README.md)，便于审阅与安全审计；源码可见不改变许可限制，
+  商业使用、再分发与衍生作品边界仍以 LICENSE 原文为准。

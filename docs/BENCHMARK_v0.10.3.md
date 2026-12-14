@@ -113,7 +113,7 @@ ML 构建（`--features server,ml`）在**写入时强制做语义编码**，实
 - fast 是 TF-IDF 快路，deep 是 ML 语义通路
 - 不同版本的编码器、合并策略、召回折叠逻辑都不同
 
-历史报告保留在私有核心仓库 `core/lrc-algo/benchmarks/`，作为对照：
+历史报告保留在核心引擎目录 `core/lrc-algo/benchmarks/`，作为对照：
 
 - `V0.9.5_BENCHMARK_REPORT.md`
 - `V0.9.7_BENCHMARK_REPORT.md`

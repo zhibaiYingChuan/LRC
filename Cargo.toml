@@ -133,9 +133,8 @@ name = "lrc"
 path = "src/bin/lrc.rs"
 required-features = ["server"]
 
-# ★ 2026-10-30：受保护层的算法行为测试随源码迁入私有子模块 `core/lrc-algo`。
-#   它们断言的是核心引擎的行为（状态机、语义探针、锚点/缺口分解、基准），
-#   内容不宜公开；这里用显式 `[[test]]` 目标继续让 CI 编译并运行。
+# 2026-12-15：核心引擎源码已随主仓库公开（`core/lrc-algo`）。
+#   以下 `[[test]]` 直接编译仓库内源码，断言状态机、语义探针、锚点/缺口分解与基准行为。
 [[test]]
 name = "benchmarks"
 path = "core/lrc-algo/tests/benchmarks.rs"

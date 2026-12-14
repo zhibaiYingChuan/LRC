@@ -20,6 +20,9 @@ services:
     environment:
       - LRC_HOST=0.0.0.0
       - LRC_PORT=3099
+      # 非回环监听必须提供 token，否则服务会按设计拒绝启动。
+      # 未设置时 compose 直接报错，而不是起一个"看似可用"的容器。
+      - LRC_API_TOKEN=${LRC_API_TOKEN:?set LRC_API_TOKEN before starting LRC}
       - LRC_MODE=${LRC_MODE:-fast}
       # LLM API 配置（可选，用于查询翻译增强）
       - LLM_API_KEY=${LLM_API_KEY:-}

@@ -36,6 +36,91 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+/// 读取 `memories.json` 并按 `memories.journal.jsonl` 重放合并（JSON 值层）。
+///
+/// 供**导出 / 迁移**等旁路使用：它们修前直接读基文件，而增量写入只落在日志里，
+/// 在日志压实前导出会漏掉最近数小时的全部新记忆。这里与主加载路径同口径：
+/// 同 id 后写胜出，墓碑 `{"deleted":true}` 删除对应条目，作废标记存在时只读基文件。
+pub fn load_memories_json_with_journal(
+    data_dir: &Path,
+) -> Result<Vec<serde_json::Value>, PersistenceError> {
+    let base_path = data_dir.join("memories.json");
+    let mut items: Vec<serde_json::Value> = if base_path.exists() {
+        let content = fs::read_to_string(&base_path)?;
+        let value: serde_json::Value = serde_json::from_str(&content)?;
+        match value {
+            serde_json::Value::Array(array) => array,
+            single => vec![single],
+        }
+    } else {
+        Vec::new()
+    };
+
+    let journal = data_dir.join("memories.journal.jsonl");
+    // 日志已作废（整库重写后清空失败）⇒ 基文件是唯一事实源。
+    if journal.with_extension("jsonl.invalidated").exists() {
+        return Ok(items);
+    }
+    let Ok(content) = fs::read_to_string(&journal) else {
+        return Ok(items);
+    };
+
+    let mut index: std::collections::HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, value)| {
+            value
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(|id| (id.to_string(), i))
+        })
+        .collect();
+
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // 截断尾行/损坏行跳过，与主加载路径一致。
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(id) = value.get("id").and_then(|id| id.as_str()) else {
+            continue;
+        };
+        if value
+            .get("deleted")
+            .and_then(|deleted| deleted.as_bool())
+            .unwrap_or(false)
+        {
+            if let Some(position) = index.remove(id) {
+                items[position] = serde_json::Value::Null;
+            }
+        } else if let Some(&position) = index.get(id) {
+            items[position] = value;
+        } else {
+            index.insert(id.to_string(), items.len());
+            items.push(value);
+        }
+    }
+    items.retain(|value| !value.is_null());
+    Ok(items)
+}
+
+/// 整库重写后清空日志；删除失败则写作废标记，避免旧日志把新写入回滚。
+pub fn invalidate_journal_after_rewrite(data_dir: &Path) {
+    let journal = data_dir.join("memories.journal.jsonl");
+    if fs::remove_file(&journal).is_ok() {
+        return;
+    }
+    if journal.exists() {
+        let marker = journal.with_extension("jsonl.invalidated");
+        if let Err(error) = crate::atomic_file::write_atomic(&marker, b"1") {
+            eprintln!("[LRC·持久化] ⚠ 日志作废标记写入失败：{error}（旧日志可能回滚本次写入）");
+        }
+    }
+}
+
 /// 锁序契约（v0.9.7 修复 GLOBAL_CODE_REVIEW_REPORT 并发 P1-5「嵌套锁」）
 /// ============================================================
 /// 本模块存在两把锁，**必须**按下述固定顺序获取，否则会构成 ABBA 死锁：
@@ -222,11 +307,34 @@ impl JsonPersistence {
         (!self.memories_file.exists()) || self.journal_len() >= Self::journal_max_bytes()
     }
 
+    /// 追加前确保日志处于可写状态：
+    /// 若上次整库重写时清日志失败留下了作废标记，先清掉残留日志与标记，
+    /// 再追加本次记录；否则 `replay_journal` 会因标记把**本次之后的所有增量**删掉。
+    ///
+    /// ★ 2026-12-15（独立复核 P1）：作废标记存在的唯一成因就是"删日志失败"，
+    /// 故这里的删除**同样可能失败**。失败时绝不能再删标记 —— 标记是"不要重放该日志"
+    /// 的唯一依据，删了它会让残留旧日志在下次启动把刚压实的新数据回滚。此时宁可让
+    /// 本次写入显式失败（调用方丢弃缓存并返回错误），也不制造"写成功但重启即丢"。
+    fn prepare_journal_for_append(&self) -> Result<(), PersistenceError> {
+        let marker = self.journal_invalidated_marker();
+        if !marker.exists() {
+            return Ok(());
+        }
+        if self.journal_file.exists() {
+            fs::remove_file(&self.journal_file).map_err(PersistenceError::Io)?;
+        }
+        // 日志已确认不存在 ⇒ 标记使命结束；标记删除失败也无害
+        // （`replay_journal` 见到标记只会再尝试删一次空日志）。
+        let _ = fs::remove_file(marker);
+        Ok(())
+    }
+
     /// 把一批记忆追加到日志（每条一行紧凑 JSON）
     fn append_journal(&self, memories: &[Memory]) -> Result<(), PersistenceError> {
         if memories.is_empty() {
             return Ok(());
         }
+        self.prepare_journal_for_append()?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -254,6 +362,7 @@ impl JsonPersistence {
     /// 物理清理发生在日志压实（`needs_compact`）时：整库重写只写存活条目，
     /// 墓碑随日志一起被丢弃。
     fn append_tombstone(&self, id: &str) -> Result<(), PersistenceError> {
+        self.prepare_journal_for_append()?;
         let line = serde_json::to_string(&JournalTombstone {
             id: id.to_string(),
             deleted: true,
@@ -272,6 +381,7 @@ impl JsonPersistence {
 
     /// 批量追加墓碑（v0.11）：一次打开、一次 fsync，避免 N 次整库检查。
     fn append_tombstones(&self, ids: &[String]) -> Result<(), PersistenceError> {
+        self.prepare_journal_for_append()?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -462,50 +572,63 @@ impl JsonPersistence {
     }
 
     fn acquire_process_write_guard(&self) -> Result<ProcessWriteGuard, PersistenceError> {
-        let guard_path = self.data_dir.join(".memories.write.guard");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&guard_path)
-            {
-                Ok(mut file) => {
-                    if let Err(error) = writeln!(file, "{}", std::process::id()) {
-                        let _ = fs::remove_file(&guard_path);
-                        return Err(error.into());
-                    }
-                    return Ok(ProcessWriteGuard { path: guard_path });
+        acquire_write_guard_in(&self.data_dir)
+    }
+}
+
+/// 跨进程写互斥（同一数据目录同一时刻只允许一个写入者）。
+///
+/// ★ 2026-12-15（独立复核 P1）：除 `JsonPersistence` 的增量写之外，
+/// **整库重写**路径（`export::import_memories` / `migration`）也必须取这把锁。
+/// 它们会"读合并基准 → 写基文件 → 作废日志"，与追加写不互斥时，并发写入者
+/// 在这两步之间追加的记忆既不在新基文件、也会随日志一起作废 ⇒ 已确认写入的数据
+/// 永久丢失。故把锁实现提为自由函数，供旁路整库重写复用。
+pub(crate) fn acquire_write_guard_in(
+    data_dir: &Path,
+) -> Result<ProcessWriteGuard, PersistenceError> {
+    let guard_path = data_dir.join(".memories.write.guard");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&guard_path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = writeln!(file, "{}", std::process::id()) {
+                    let _ = fs::remove_file(&guard_path);
+                    return Err(error.into());
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let guard_pid = fs::read_to_string(&guard_path)
-                        .ok()
-                        .and_then(|value| value.trim().parse::<u32>().ok());
-                    let stale = guard_pid
-                        .map(|pid| !crate::process_guard::is_pid_alive(pid))
-                        .unwrap_or(false);
-                    if stale {
+                return Ok(ProcessWriteGuard { path: guard_path });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let guard_pid = fs::read_to_string(&guard_path)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u32>().ok());
+                let stale = guard_pid
+                    .map(|pid| !crate::process_guard::is_pid_alive(pid))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&guard_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    if guard_pid.is_none() {
                         let _ = fs::remove_file(&guard_path);
                         continue;
                     }
-                    if Instant::now() >= deadline {
-                        if guard_pid.is_none() {
-                            let _ = fs::remove_file(&guard_path);
-                            continue;
-                        }
-                        return Err(PersistenceError::Other(
-                            "等待跨进程 JSON 写入锁超时".to_string(),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+                    return Err(PersistenceError::Other(
+                        "等待跨进程 JSON 写入锁超时".to_string(),
+                    ));
                 }
-                Err(error) => return Err(error.into()),
+                std::thread::sleep(Duration::from_millis(10));
             }
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
-struct ProcessWriteGuard {
+pub(crate) struct ProcessWriteGuard {
     path: PathBuf,
 }
 
@@ -772,25 +895,28 @@ impl Persistence for JsonPersistence {
             )
         })?;
 
-        // 构建 ID → 索引 映射，支持"已存在则更新，不存在则追加"
-        // 使用 String 作为 key（拥有所有权），避免 &str 借用 existing 导致可变借用冲突
+        // 构建待写入条目的借用映射：键借用 `memories`，不借用 `existing`，
+        // 因此可在 `existing.iter_mut()` 期间安全移除，无需为全库 id 克隆 String。
         let __st_t1 = std::time::Instant::now();
-        let mut index_map: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::with_capacity(existing.len() + memories.len());
-        for (i, m) in existing.iter().enumerate() {
-            index_map.insert(m.id.clone(), i);
+        let mut pending: std::collections::HashMap<&str, &Memory> =
+            std::collections::HashMap::with_capacity(memories.len());
+        for m in memories {
+            pending.insert(m.id.as_str(), m);
         }
         let __st_idmap = __st_t1.elapsed().as_secs_f64();
 
+        for slot in existing.iter_mut() {
+            if let Some(new_memory) = pending.remove(slot.id.as_str()) {
+                *slot = new_memory.clone();
+            }
+        }
+        // 保持输入顺序追加新条目；`remove` 同时处理输入内的重复 id。
+        // 推送 `pending` 里的值而非当前 `m`：`pending` 存的是**后写覆盖前写**的末条，
+        // 与旧实现（逐条覆盖）和日志重放（后写胜出）口径一致；直接推 `m` 会让
+        // "压实路径"首条胜出、"日志重放路径"末条胜出，同一批次得到两种结果。
         for m in memories {
-            match index_map.get(&m.id) {
-                Some(&idx) => {
-                    existing[idx] = m.clone();
-                }
-                None => {
-                    existing.push(m.clone());
-                    index_map.insert(m.id.clone(), existing.len() - 1);
-                }
+            if let Some(last) = pending.remove(m.id.as_str()) {
+                existing.push(last.clone());
             }
         }
 
@@ -1423,6 +1549,42 @@ mod tests {
     }
 
     /// ★ B-1 守卫：基文件 + 追加日志必须合并加载，且**同 id 后写胜出**。
+    /// 导出/迁移视图必须合并日志与墓碑，不能只读基文件。
+    #[test]
+    fn test_export_view_merges_journal_and_tombstones() {
+        let dir = TempDir::new().expect("应创建临时目录");
+        let path = dir.path();
+        fs::write(
+            path.join("memories.json"),
+            r#"[{"id":"a","content":"old-a"},{"id":"b","content":"old-b"}]"#,
+        )
+        .expect("写基文件");
+        fs::write(
+            path.join("memories.journal.jsonl"),
+            "{\"id\":\"b\",\"content\":\"new-b\"}\n\
+             {\"id\":\"c\",\"content\":\"new-c\"}\n\
+             {\"id\":\"a\",\"deleted\":true}\n",
+        )
+        .expect("写日志");
+
+        let items = load_memories_json_with_journal(path).expect("合并日志");
+        let ids: Vec<&str> = items
+            .iter()
+            .filter_map(|value| value.get("id").and_then(|id| id.as_str()))
+            .collect();
+        assert_eq!(ids, vec!["b", "c"], "应覆盖同 id、追加新 id、移除墓碑");
+        assert_eq!(
+            items[0].get("content").and_then(|value| value.as_str()),
+            Some("new-b"),
+            "后写应覆盖基文件"
+        );
+
+        // 作废标记存在时只读基文件，不重放残留日志。
+        fs::write(path.join("memories.journal.jsonl.invalidated"), b"1").expect("写作废标记");
+        let items = load_memories_json_with_journal(path).expect("读取基文件");
+        assert_eq!(items.len(), 2, "作废后只应返回基文件两条");
+    }
+
     #[test]
     fn test_journal_replay_merges_and_overrides() {
         let dir = TempDir::new().expect("应创建临时目录");
@@ -1506,6 +1668,48 @@ mod tests {
         let loaded = p2.load_all_memories().expect("应可加载");
         assert_eq!(loaded.len(), 1, "墓碑之后的写入应使记忆复活");
         assert_eq!(loaded[0].content, "重新写入");
+    }
+
+    /// ★ 2026-12-15（独立复核）：作废标记存在时，下一次追加必须先清掉陈旧日志再写，
+    /// 否则重启后 `replay_journal` 因标记跳过整份日志，刚确认写入的记忆静默消失。
+    #[test]
+    fn test_append_after_invalidation_marker_discards_stale_journal() {
+        let dir = TempDir::new().expect("应创建临时目录");
+        let data_dir = dir.path().to_string_lossy().to_string();
+        let p = JsonPersistence::new(&data_dir).expect("应成功创建");
+        // 基文件：只有 mem-base（模拟整库重写后的状态）
+        p.replace_all_memories(&[make_test_memory("mem-base", "基文件")])
+            .expect("应写出基文件");
+        // 残留日志：陈旧内容 mem-stale（模拟清日志失败留下的旧日志）
+        std::fs::write(
+            dir.path().join("memories.journal.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::to_string(&make_test_memory("mem-stale", "陈旧日志")).unwrap()
+            ),
+        )
+        .expect("应写入残留日志");
+        std::fs::write(dir.path().join("memories.journal.jsonl.invalidated"), "1")
+            .expect("应写入作废标记");
+
+        // 新实例追加一条：必须清掉陈旧日志，只保留本次追加
+        let p2 = JsonPersistence::new(&data_dir).expect("应成功创建");
+        p2.save_memory(&make_test_memory("mem-new", "新写入"))
+            .expect("应成功追加");
+
+        let p3 = JsonPersistence::new(&data_dir).expect("应成功创建");
+        let mut ids: Vec<String> = p3
+            .load_all_memories()
+            .expect("应可加载")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["mem-base", "mem-new"],
+            "陈旧日志不得复活，新写入必须可见"
+        );
     }
 
     #[test]

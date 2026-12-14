@@ -134,7 +134,7 @@ pub mod test_env {
                 include_str!("memory_state_machine.rs"),
             ),
             (
-                // 2026-10-30：受保护层源码已迁入私有子模块，路径随之改变
+                // 2026-12-15：受保护层源码随主仓库公开，位于 core/lrc-algo
                 "core/lrc-algo/src/engine/model_resolver.rs",
                 include_str!("../core/lrc-algo/src/engine/model_resolver.rs"),
             ),
@@ -311,10 +311,9 @@ pub mod reclassify_job;
 pub mod absorb_service;
 
 // === Layer 2: 受保护核心引擎（专有研究许可） ===
-// ⚠️ 2026-10-30 起核心引擎源码**不再随公开仓库分发**：
-//   受保护层代码已迁入私有仓库，公开仓库通过 git submodule（`core/lrc-algo`）
-//   以 `#[path]` 挂载编译。没有该子模块时本 crate 无法编译 ——
-//   外部用户只能通过官方安装包使用本产品。
+// 2026-12-15 起核心引擎源码随本仓库公开（`core/lrc-algo`），通过 `#[path]` 挂载编译；
+// 源码可见不改变许可限制：本层仍适用根目录 `LICENSE` 的研究许可条款，商业使用/
+// 再分发/衍生作品边界以该文件为准。
 #[path = "../core/lrc-algo/src/engine/mod.rs"]
 pub mod engine;
 

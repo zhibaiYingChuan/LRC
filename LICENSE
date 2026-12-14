@@ -4,24 +4,25 @@ DaoTi Research License v1.0
 本许可证（以下简称"本协议"）适用于 Loong Recall (L-RC / 忆) 项目中包含模型底层架构衍生
 算法的源代码文件和编译产物，包括但不限于以下受保护文件：
 
-  - src/engine/encoder.rs       （语义编码算法）
-  - src/engine/retriever.rs     （向量检索算法）
-  - src/engine/manager.rs       （编排引擎）
-  - src/engine/encoder_codebert.rs （外部编码器适配）
-  - src/engine/mod.rs           （模块入口）
+  - core/lrc-algo/src/engine/encoder.rs       （语义编码算法）
+  - core/lrc-algo/src/engine/retriever.rs     （向量检索算法）
+  - core/lrc-algo/src/engine/manager.rs       （编排引擎）
+  - core/lrc-algo/src/engine/encoder_codebert.rs （外部编码器适配）
+  - core/lrc-algo/src/engine/mod.rs           （模块入口）
 
 以及上述文件编译后产生的任何二进制产物（如 .exe, .dll, .so 等）。
 
-### 源码分发状态（2026-10-30 起）
+### 源码分发状态（2026-12-15 起）
 
-自 2026-10-30 起，上述受保护文件的**源码不再随公开仓库分发**：它们已迁入私有仓库
-（`LRC-core`，许可同本协议），公开仓库仅以 git submodule（`core/lrc-algo`）引用，
-且该子模块对未授权访问者不可拉取。因此：
+自 2026-12-15 起，上述受保护文件的源码随公开仓库（`core/lrc-algo/`）一并分发，
+以便审阅、构建与安全审计。源码可见**不改变**本协议的任何权利限制：受保护层仍适用
+本协议，公开层仍适用 Apache License 2.0（§2.2）。
 
-- **公开仓库不构成任何源码授权**：无法从公开仓库获取或重建受保护算法；
-- **二进制分发即正常授权使用**：通过官方发布渠道获取的安装包中包含受保护算法的
-  编译产物，属本协议许可范围内的正常分发（§2.2）；
-- 本协议此前授予的"研究用途"范围不变，但研究对象仅限已合法获得的源码/产物。
+- 公开仓库中的受保护源码仅按本协议授权使用，不构成对商业使用、再分发或
+  创建衍生作品的额外许可；
+- 通过官方发布渠道获取的安装包中包含受保护算法的编译产物，属本协议许可范围内的
+  正常分发（§2.2）；
+- 本协议此前授予的"研究用途"范围不变。
 
 
 ====================================================================
@@ -69,11 +70,12 @@ DaoTi Research License v1.0
 与 src/lib.rs 中十余个标记为「Layer 1 (Apache 2.0)」的模块、以及
 scripts/check_algorithm_leak.py 的 4 文件扫描面**三处口径互不重合**，故此处明确为目录级定义）：
 
-  - **公开层** = 仓库中 `src/engine/` 目录**之外**的全部源码
+  - **公开层** = 仓库中 `core/lrc-algo/src/engine/` 目录（历史路径写作 `src/engine/`）**之外**的全部源码
     （包括但不限于 src/chunker.rs、src/server.rs、src/bin/server.rs、src/lib.rs、
       src/v1_api.rs、src/memory_store.rs、src/persistence/、src/privacy.rs 等）
     —— 适用 Apache License 2.0（详见 LICENSE_CODE 文件）；
-  - **受保护层** = `src/engine/` 目录（含其中所有文件，以及经 `pub use` 再导出的同名路径）
+  - **受保护层** = `core/lrc-algo/src/engine/` 目录（历史路径写作 `src/engine/`，含其中所有文件，
+    以及经 `pub use` 再导出的同名路径）
     —— 适用本协议 (DaoTi Research License v1.0)；
   - 项目**编译产物**中的受保护算法部分同样适用本协议。
 

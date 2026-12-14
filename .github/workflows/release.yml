@@ -1,4 +1,4 @@
-﻿name: Release
+name: Release
 
 on:
   push:
@@ -33,9 +33,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          token: ${{ secrets.CORE_REPO_TOKEN }}
-          submodules: recursive
       - name: Harden Runner
         uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
         with:
@@ -340,9 +337,6 @@ jobs:
       - name: Checkout
         id: checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          token: ${{ secrets.CORE_REPO_TOKEN }}
-          submodules: recursive
         continue-on-error: true
       - name: Checkout (retry on failure)
         if: steps.checkout.outcome == 'failure'
@@ -663,9 +657,6 @@ jobs:
       - name: Checkout
         id: checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          token: ${{ secrets.CORE_REPO_TOKEN }}
-          submodules: recursive
         continue-on-error: true
       - name: Checkout (retry on failure)
         if: steps.checkout.outcome == 'failure'
@@ -1256,9 +1247,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          token: ${{ secrets.CORE_REPO_TOKEN }}
-          submodules: recursive
       - name: Harden Runner
         uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
         with:
@@ -1522,9 +1510,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          token: ${{ secrets.CORE_REPO_TOKEN }}
-          submodules: recursive
       - name: Harden Runner
         uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
         with:
@@ -1602,12 +1587,13 @@ jobs:
           MIRROR_USER: ${{ secrets.MIRROR_USER }}
           MIRROR_PATH: ${{ secrets.MIRROR_PATH }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+          MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
         run: |
-          if [ -n "$MIRROR_HOST" ] && [ -n "$MIRROR_USER" ] && [ -n "$MIRROR_PATH" ] && [ -n "$MIRROR_SSH_KEY" ]; then
+          if [ -n "$MIRROR_HOST" ] && [ -n "$MIRROR_USER" ] && [ -n "$MIRROR_PATH" ] && [ -n "$MIRROR_SSH_KEY" ] && [ -n "$MIRROR_KNOWN_HOSTS" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::镜像同步已跳过：未配置 MIRROR_HOST / MIRROR_USER / MIRROR_PATH / MIRROR_SSH_KEY"
+            echo "::warning::镜像同步已跳过：未配置 MIRROR_HOST / MIRROR_USER / MIRROR_PATH / MIRROR_SSH_KEY / MIRROR_KNOWN_HOSTS"
           fi
         shell: bash
 
@@ -1725,13 +1711,13 @@ jobs:
           printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/id_mirror
           chmod 600 ~/.ssh/id_mirror
 
-          if [ -n "$MIRROR_KNOWN_HOSTS" ]; then
-            printf '%s\n' "$MIRROR_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          else
-            # 未固定主机公钥时退化为首次连接信任；仍比 StrictHostKeyChecking=no 安全。
-            echo "::warning::未配置 MIRROR_KNOWN_HOSTS，本次以 ssh-keyscan 结果作为主机公钥"
-            ssh-keyscan -H "$MIRROR_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          if [ -z "$MIRROR_KNOWN_HOSTS" ]; then
+            # fail-closed：现场 ssh-keyscan 等于首次连接无条件信任，攻击者可
+            # 通过 MITM 取得镜像写权限并替换安装包，属供应链投毒面。
+            echo "::error::未配置 MIRROR_KNOWN_HOSTS，拒绝使用 ssh-keyscan 现场信任主机"
+            exit 1
           fi
+          printf '%s\n' "$MIRROR_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
         shell: bash
 

@@ -20,6 +20,13 @@ fn main() {
         hash_directory(&src_dir, &mut hasher);
     }
 
+    // 2026-12-15：核心引擎源码已并入仓库，必须一并纳入防篡改哈希，
+    // 否则修改 core/lrc-algo 下的引擎代码不会改变完整性指纹。
+    let core_dir = manifest_dir.join("core").join("lrc-algo").join("src");
+    if core_dir.exists() {
+        hash_directory(&core_dir, &mut hasher);
+    }
+
     let cargo_toml = manifest_dir.join("Cargo.toml");
     if cargo_toml.exists() {
         let content = fs::read_to_string(&cargo_toml).unwrap_or_default();
@@ -53,6 +60,9 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=src/");
+    // 核心引擎源码已并入仓库：不声明它，改动 core/ 不会触发本脚本重跑，
+    // SOURCE_INTEGRITY_HASH 会停留在旧值（防篡改校验失去灵敏度）。
+    println!("cargo:rerun-if-changed=core/");
     println!("cargo:rerun-if-changed=Cargo.toml");
 }
 

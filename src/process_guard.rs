@@ -203,7 +203,24 @@ impl SingletonLock {
                 let stale_pid = std::fs::read_to_string(&guard_path)
                     .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok());
-                if stale_pid.map(|pid| !is_pid_alive(pid)).unwrap_or(false) {
+                // 空文件/不可解析（create_new 后、write 前被强杀，或断电未落盘）
+                // 不能让 `unwrap_or(false)` 永久判定"有进程持有"——那会使每次启动
+                // 都返回 LockAcquireFailed，只能手动删文件。
+                // 解析失败时按 mtime 判定：超过 60s 视为陈旧，可清理重试。
+                let stale = match stale_pid {
+                    Some(pid) => !is_pid_alive(pid),
+                    None => std::fs::metadata(&guard_path)
+                        .and_then(|meta| meta.modified())
+                        .map(|modified| {
+                            modified
+                                .elapsed()
+                                .map(|age| age.as_secs() >= 60)
+                                .unwrap_or(false)
+                        })
+                        // 元数据读取失败（文件刚被移除等）⇒ 允许重试一次
+                        .unwrap_or(true),
+                };
+                if stale {
                     let _ = std::fs::remove_file(&guard_path);
                     let mut file = OpenOptions::new()
                         .write(true)

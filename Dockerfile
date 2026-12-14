@@ -25,7 +25,9 @@ RUN cargo fetch || true
 RUN rm -rf src
 
 # 复制源码和静态资源（编译时通过 include_str! 嵌入）
+# core/ 为核心引擎源码，src/lib.rs 通过 #[path] 引用，缺少会导致编译失败。
 COPY src/ ./src/
+COPY core/ ./core/
 COPY static/ ./static/
 
 # 编译 release 版本（仅 server feature）

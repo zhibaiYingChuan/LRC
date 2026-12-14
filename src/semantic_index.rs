@@ -202,13 +202,21 @@ impl SemanticIndex {
                 *entry = score;
             }
         }
-        let mut scored: Vec<(String, f32)> = best
+        // 只保留前 top_k：先按引用做原地划分，再只对窗口内条目排序并转 String，
+        // 避免为大库里的每个命中都分配一个 String、并对全量做排序。
+        let mut scored: Vec<(&str, f32)> = best.into_iter().collect();
+        let order = |a: &(&str, f32), b: &(&str, f32)| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        };
+        if scored.len() > top_k {
+            scored.select_nth_unstable_by(top_k, order);
+            scored.truncate(top_k);
+        }
+        scored.sort_by(order);
+        scored
             .into_iter()
             .map(|(id, score)| (id.to_string(), score))
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k);
-        scored
+            .collect()
     }
 
     /// 从二进制文件加载（缺失/损坏/版本不符 ⇒ 空索引）。

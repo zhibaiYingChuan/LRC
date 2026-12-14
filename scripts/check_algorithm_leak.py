@@ -14,7 +14,7 @@ Loong Recall — 公开层核心算法泄露检测脚本
 那会让这些实现脱离 DaoTi Research License 的约束。
 
 **本脚本不防、也不该防什么**：八卦/洛书/道体等**术语与数据结构本身**。
-经实测取证（2026-09-19）：若把扫描范围无差别扩大为"除 src/engine/ 外的
+经实测取证（2026-09-19）：若把扫描范围无差别扩大为"除 core/lrc-algo/src/engine/ 外的
 全部源码"，会命中 **2039 处**（`八卦编码` 821、`洛书算法` 806、
 `道枢映射` 368、`剪枝算法` 32），遍布 `memory_store.rs`、`graph_store.rs`、
 `memory_state_machine.rs` 等 —— 这些并非泄露，而是**产品功能本身**：
@@ -24,7 +24,7 @@ Loong Recall — 公开层核心算法泄露检测脚本
 **不承载符号层数据结构**，一旦出现受保护术语即为异常（大概率是误粘贴）。
 
 **真正的许可边界不在本脚本，而在**：
-  · `LICENSE` §2.2 —— 声明 `src/engine/` 整体适用 DaoTi Research License，
+  · `LICENSE` §2.2 —— 声明 `core/lrc-algo/src/engine/` 整体适用 DaoTi Research License，
     且**编译产物中的受保护算法部分同样适用**（即：进安装包是许可内的正常分发，
     不是"泄露"）；
   · `README.md` 的「道体（Daoti）边界」小节 —— 向用户如实说明哪些随包、
@@ -39,8 +39,8 @@ from pathlib import Path
 #
 # ⚠️ 口径澄清（v0.9.11 / G10 / CR-52）—— 本列表**不是**许可边界：
 #   · **许可边界**由 `LICENSE` §2.2 定义为**目录级**：
-#       `src/engine/` 之外的全部源码 = 公开层（Apache 2.0）；
-#       `src/engine/` 目录（及其再导出）= 受保护层（DaoTi Research License）。
+#       `core/lrc-algo/src/engine/` 之外的全部源码 = 公开层（Apache 2.0）；
+#       `core/lrc-algo/src/engine/` 目录（及其再导出）= 受保护层（DaoTi Research License）。
 #   · **本列表是"泄露扫描面"**：从公开层里挑出**有可能误引受保护术语**的文件
 #     （服务入口、切分器、crate 根）逐行扫描。它是公开层的**真子集**，
 #     二者不相等**是设计使然**，不是遗漏。
@@ -56,7 +56,7 @@ PUBLIC_FILES = [
 ]
 
 # ─── 扫描面自检（CR-52）：不得包含受保护层文件 ───
-_PROTECTED_PREFIX = "src/engine/"
+_PROTECTED_PREFIX = "core/lrc-algo/src/engine/"
 for _f in PUBLIC_FILES:
     assert not _f.replace("\\", "/").startswith(_PROTECTED_PREFIX), (
         f"泄露扫描面不得包含受保护层文件: {_f}"

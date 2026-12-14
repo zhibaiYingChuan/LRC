@@ -147,25 +147,13 @@ fn scan_legacy_sources_in(home: &Path) -> Vec<MigrationSource> {
     sources
 }
 
-/// 从 memories.json 文件读取记忆列表（JSON 层面，兼容老版本格式）
+/// 从数据目录读取记忆列表（JSON 层面，兼容老版本格式）。
+///
+/// **必须合并追加日志**：迁移前若只读 `memories.json`，日志中尚未压实的新记忆
+/// 会被静默丢弃；迁移完成后这些记忆只剩在旧目录的日志里，等于从活动库消失。
 fn read_memories(data_dir: &Path) -> LrcResult<Vec<serde_json::Value>> {
-    let memory_file = data_dir.join("memories.json");
-    if !memory_file.exists() {
-        return Ok(Vec::new());
-    }
-    let content = std::fs::read_to_string(&memory_file)
-        .map_err(|e| LrcError::io(format!("读取 {} 失败: {}", memory_file.display(), e)))?;
-    // 兼容两种格式：Vec<Memory> 或单个 Memory 对象
-    let memories: Vec<serde_json::Value> = if content.trim_start().starts_with('[') {
-        serde_json::from_str(&content)
-            .map_err(|e| LrcError::parse(format!("解析 {} 失败: {}", memory_file.display(), e)))?
-    } else {
-        // 单对象格式，包装为数组
-        let single: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| LrcError::parse(format!("解析 {} 失败: {}", memory_file.display(), e)))?;
-        vec![single]
-    };
-    Ok(memories)
+    crate::persistence::json::load_memories_json_with_journal(data_dir)
+        .map_err(|e| LrcError::parse(format!("读取 {} 的记忆数据失败: {e}", data_dir.display())))
 }
 
 /// 获取记忆的 id 和 updated_at（用于去重）
@@ -229,6 +217,22 @@ fn execute_migration_in(home: &Path) -> MigrationReport {
 
     let sources = scan_legacy_sources_in(&home);
     report.sources_scanned = sources.len();
+
+    // global 目录：既是合并基准的来源之一，也是最终写入目标。
+    let global_dir = home.join(".loong-recall").join("global").join("data");
+    if let Err(e) = std::fs::create_dir_all(&global_dir) {
+        report.error = Some(format!("创建 global 目录失败: {}", e));
+        return report;
+    }
+    // 整库重写 + 作废日志与增量追加共用同一把跨进程写锁（读取合并基准之前就要持有，
+    // 否则"读基准 → 写基文件 → 作废日志"之间并发追加的记忆会被静默丢弃）。
+    let _write_guard = match crate::persistence::json::acquire_write_guard_in(&global_dir) {
+        Ok(guard) => guard,
+        Err(e) => {
+            report.error = Some(format!("获取 global 写入互斥失败: {}", e));
+            return report;
+        }
+    };
 
     // 按 id 去重的记忆池：id -> (记忆, 来源, updated_at)
     let mut memory_pool: HashMap<String, (serde_json::Value, String, String)> = HashMap::new();
@@ -327,13 +331,7 @@ fn execute_migration_in(home: &Path) -> MigrationReport {
         }
     }
 
-    // 写入 global 目录
-    let global_dir = home.join(".loong-recall").join("global").join("data");
-    if let Err(e) = std::fs::create_dir_all(&global_dir) {
-        report.error = Some(format!("创建 global 目录失败: {}", e));
-        return report;
-    }
-
+    // 写入 global 目录（目录与写互斥已在扫描后取得）
     let global_file = global_dir.join("memories.json");
     let merged_json = match serde_json::to_string_pretty(&merged) {
         Ok(s) => s,
@@ -342,17 +340,12 @@ fn execute_migration_in(home: &Path) -> MigrationReport {
             return report;
         }
     };
-    let temp_file = global_file.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&temp_file, merged_json) {
-        let _ = std::fs::remove_file(&temp_file);
+    if let Err(e) = crate::atomic_file::write_atomic(&global_file, merged_json.as_bytes()) {
         report.error = Some(format!("写入 global memories.json 失败: {}", e));
         return report;
     }
-    if let Err(e) = std::fs::rename(&temp_file, &global_file) {
-        let _ = std::fs::remove_file(&temp_file);
-        report.error = Some(format!("替换 global memories.json 失败: {}", e));
-        return report;
-    }
+    // 基文件已整库重写 ⇒ 作废旧日志，避免启动重放把迁移结果覆盖回旧状态。
+    crate::persistence::json::invalidate_journal_after_rewrite(&global_dir);
 
     // 非 global 源文件重命名 .bak；备份失败明确阻断迁移成功。
     for source in &sources {
@@ -367,6 +360,26 @@ fn execute_migration_in(home: &Path) -> MigrationReport {
         match std::fs::rename(&memory_file, &bak_file) {
             Ok(()) => {
                 report.files_backed_up += 1;
+                // 日志同样必须退休：`read_memories` 已把日志内容并入 global，
+                // 若把它留在源目录，基文件被改名后下次启动会单独重放日志，
+                // 让已迁移的记忆在项目库"复活"（global + 项目各一份）。
+                let source_journal = source.data_dir.join("memories.journal.jsonl");
+                if source_journal.exists() {
+                    let journal_bak = source_journal.with_extension("jsonl.bak");
+                    if let Err(e) = std::fs::rename(&source_journal, &journal_bak) {
+                        // 改名失败 ⇒ 至少作废，绝不留给启动重放
+                        crate::persistence::json::invalidate_journal_after_rewrite(
+                            &source.data_dir,
+                        );
+                        report.error = Some(format!("备份迁移源日志失败: {}", e));
+                        for s in &mut report.sources {
+                            if s.data_dir == source.data_dir.to_string_lossy() {
+                                s.status = format!("日志备份失败: {}", e);
+                            }
+                        }
+                        return report;
+                    }
+                }
                 // 更新对应 source 的 backed_up 状态
                 for s in &mut report.sources {
                     if s.data_dir == source.data_dir.to_string_lossy() {
@@ -396,11 +409,33 @@ fn execute_migration_in(home: &Path) -> MigrationReport {
                 let data_dir = fp_dir.join("data");
                 let mem_file = data_dir.join("memories.json");
                 let bak_file = data_dir.join("memories.json.bak");
-                // 既无 memories.json 也无 .bak，且只有 .lrc.lock → 空目录
+                // 既无 memories.json 也无 .bak 时，只有"除锁文件外再无其他内容"
+                // 才是可删的空项目目录。修前只检查锁文件存在就 remove_dir_all，
+                // 会连带删除 chunks.json、meta.json（自定义项目名）与 lifecycle.json。
                 if !mem_file.exists() && !bak_file.exists() {
-                    let lock_file = data_dir.join(".lrc.lock");
-                    if lock_file.exists() {
-                        let _ = std::fs::remove_dir_all(&fp_dir);
+                    // 读取失败（条目不可读）按"非空"处理，绝不当作可删空目录。
+                    let only_runtime_locks = std::fs::read_dir(&data_dir)
+                        .map(|mut entries| {
+                            entries.all(|entry| match entry {
+                                Ok(entry) => {
+                                    let name = entry.file_name();
+                                    let name = name.to_string_lossy();
+                                    name == ".lrc.lock"
+                                        || name == ".lrc.lock.guard"
+                                        || name == ".lrc-dev.lock"
+                                        || name.ends_with(".tmp")
+                                }
+                                Err(_) => false,
+                            })
+                        })
+                        .unwrap_or(false);
+                    if only_runtime_locks {
+                        // 只删 data/ 层，再尝试删除**已空**的 fp_dir（非递归）。
+                        // 直接 `remove_dir_all(&fp_dir)` 会连带删掉与 data/ 平级的
+                        // `meta.json`（自定义项目名）——"空"的判定只看过 data/，
+                        // 无权处置父层内容。
+                        let _ = std::fs::remove_dir_all(&data_dir);
+                        let _ = std::fs::remove_dir(&fp_dir);
                     }
                 }
             }
@@ -608,5 +643,61 @@ mod tests {
             legacy.join("memories.json").exists(),
             "拒绝之后 legacy 源必须原封不动"
         );
+    }
+
+    /// ★ 2026-12-15（独立复核 P1）：清理空项目目录只能删 `data/` 层，
+    /// 不得连带删除与 `data/` 平级的 `meta.json`（自定义项目名）。
+    #[test]
+    fn execute_migration_in_keeps_project_meta_json() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let fp_dir = home.join(".loong-recall").join("projects").join("fp-empty");
+        let data_dir = fp_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join(".lrc.lock"), "123").unwrap();
+        std::fs::write(fp_dir.join("meta.json"), r#"{"name":"我的项目"}"#).unwrap();
+
+        let report = execute_migration_in(home);
+        assert!(report.success, "迁移应成功：{:?}", report.error);
+        assert!(!data_dir.exists(), "只有运行时锁的 data/ 应被清理");
+        assert!(
+            fp_dir.join("meta.json").exists(),
+            "平级的 meta.json 不得被连带删除"
+        );
+    }
+
+    /// ★ 2026-12-15（独立复核 P1）：源日志已并入 global 后必须随基文件一起退休，
+    /// 否则基文件被改名后下次启动单独重放日志，记忆会在项目库"复活"（重复）。
+    #[test]
+    fn execute_migration_in_retires_source_journal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        let legacy = write_project_source(home, "fp-journal", r#"[{"id":"a","content":"A"}]"#);
+        std::fs::write(
+            legacy.join("memories.journal.jsonl"),
+            "{\"id\":\"b\",\"content\":\"B\",\"memory_type\":\"fact\",\"importance\":5,\
+             \"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-02T00:00:00Z\",\
+             \"last_accessed\":\"2026-01-02T00:00:00Z\"}\n",
+        )
+        .unwrap();
+
+        let report = execute_migration_in(home);
+        assert!(report.success, "迁移应成功：{:?}", report.error);
+        assert!(
+            !legacy.join("memories.journal.jsonl").exists(),
+            "源日志必须退休，不得留在原目录"
+        );
+        assert!(
+            legacy.join("memories.journal.jsonl.bak").exists(),
+            "源日志应改名保留 .bak 备份"
+        );
+        let global = std::fs::read_to_string(
+            home.join(".loong-recall")
+                .join("global")
+                .join("data")
+                .join("memories.json"),
+        )
+        .unwrap();
+        assert!(global.contains("\"b\""), "日志中的增量也必须迁入 global");
     }
 }

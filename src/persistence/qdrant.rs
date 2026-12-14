@@ -343,25 +343,34 @@ impl QdrantPersistence {
     ///
     /// **失败只告警不返回错误**：兜底是主存储的旁路，写兜底失败不应使业务写入失败。
     fn append_fallback_wal(&self, record: &FallbackRecord) {
+        if let Err(error) = self.try_append_fallback_wal(record) {
+            eprintln!("[LRC·Qdrant·兜底] 写 WAL 失败: {error}");
+        }
+    }
+
+    /// 追加 WAL 并把失败返回给调用方。
+    ///
+    /// 删除路径必须用这个版本：墓碑没写成功却返回"已删除"，重启后旧 Memory 行
+    /// 会把记忆复活。
+    fn try_append_fallback_wal(&self, record: &FallbackRecord) -> Result<(), PersistenceError> {
         let Some(path) = self.fallback_file() else {
-            return;
+            return Ok(());
         };
-        let Ok(line) = serde_json::to_string(record) else {
-            return;
-        };
+        let line = serde_json::to_string(record)?;
         use std::io::Write;
-        match std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)
-        {
-            Ok(mut f) => {
-                if let Err(e) = writeln!(f, "{line}") {
-                    eprintln!("[LRC·Qdrant·兜底] 写 WAL 失败: {e}");
-                }
-            }
-            Err(e) => eprintln!("[LRC·Qdrant·兜底] 打开 WAL 失败（{}）: {e}", path.display()),
-        }
+            .open(&path)
+            .map_err(|e| {
+                PersistenceError::Io(std::io::Error::other(format!(
+                    "打开兜底 WAL 失败（{}）: {e}",
+                    path.display()
+                )))
+            })?;
+        writeln!(file, "{line}")?;
+        file.sync_data()?;
+        Ok(())
     }
 
     /// 用给定集合**原子重写** WAL（Qdrant 成功加载后对齐镜像时使用）
@@ -841,7 +850,9 @@ impl Persistence for QdrantPersistence {
         }
         // v0.9.11（G5 / CR-18）：删除必须写入**墓碑**。
         // 若只追加 Memory 记录，重启重放会把已删记忆**复活**。
-        self.append_fallback_wal(&FallbackRecord::Delete { id: id.to_string() });
+        // 这里改为传播失败：远端已删但墓碑没落盘时若返回成功，重启后会从旧
+        // WAL 行恢复该条，用户却以为删除已完成。
+        self.try_append_fallback_wal(&FallbackRecord::Delete { id: id.to_string() })?;
         Ok(found)
     }
 

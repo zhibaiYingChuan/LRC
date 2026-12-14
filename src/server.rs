@@ -2770,9 +2770,19 @@ async fn handle_list_memories(
             .unwrap_or(false),
     };
 
-    // v0.9.11（G4 / CR-11）：有界取锁（只读路径同样不得无限排队）
-    let store = state.memory_store.read().await;
-    match store.list_memories(&filter) {
+    // 列表查询内部有全库扫描 + 磁盘 I/O，移入阻塞线程池执行，
+    // 避免在 Tokio worker 上同步阻塞（锁在阻塞线程内用 blocking_read 获取）。
+    let store = state.memory_store.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let store = store.blocking_read();
+        store.list_memories(&filter)
+    })
+    .await;
+    let listed = match joined {
+        Ok(result) => result,
+        Err(e) => return make_error(id, -32603, &format!("存储任务异常: {e}")),
+    };
+    match listed {
         Ok((memories, total)) => {
             let mut text = format!("记忆列表 (共 {} 条，本页 {} 条)\n\n", total, memories.len());
 
@@ -2966,9 +2976,18 @@ async fn handle_remember(
     };
     let memory = input.into_memory();
 
-    // v0.9.11（G4 / CR-11）：有界取锁
-    let store = state.memory_store.write().await;
-    match store.remember(memory) {
+    // 写入内部有 fsync，移入阻塞线程池执行，避免在 Tokio worker 上同步阻塞。
+    let store = state.memory_store.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let store = store.blocking_write();
+        store.remember(memory)
+    })
+    .await;
+    let remembered = match joined {
+        Ok(result) => result,
+        Err(e) => return make_error(id, -32603, &format!("存储任务异常: {e}")),
+    };
+    match remembered {
         Ok(saved) => {
             // 写入成功后，确保项目元信息存在（用于前端显示项目名而非指纹）
             // 失败时仅记录日志，不阻塞记忆写入
@@ -3130,9 +3149,28 @@ async fn handle_tools_call(
                     )
                 }
             };
-            // v0.9.11（G4 / CR-11）：有界取锁
-            let store = state.memory_store.write().await;
-            match store.get_visible_memory(memory_id, &scope) {
+            // 可见性校验与更新必须在**同一个写锁临界区**内、按原顺序完成；
+            // 两者内部都有磁盘 I/O，一并移入阻塞线程池，避免在 Tokio worker 上同步阻塞。
+            let store = state.memory_store.clone();
+            let memory_id_owned = memory_id.to_string();
+            let new_content_owned = new_content.to_string();
+            let joined = tokio::task::spawn_blocking(move || {
+                let store = store.blocking_write();
+                let visible = store.get_visible_memory(&memory_id_owned, &scope);
+                let updated = if let Ok(Some(_)) = &visible {
+                    store.update_memory(&memory_id_owned, &new_content_owned, new_importance)
+                } else {
+                    // 未通过可见性校验时不更新；外层会先行返回，此占位不会被消费
+                    Ok(None)
+                };
+                (visible, updated)
+            })
+            .await;
+            let (visible, updated) = match joined {
+                Ok(result) => result,
+                Err(e) => return make_error(id, -32603, &format!("存储任务异常: {e}")),
+            };
+            match visible {
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     let text = format!("未找到记忆: {}", memory_id);
@@ -3146,7 +3184,7 @@ async fn handle_tools_call(
                 }
                 Err(e) => return make_error(id, -32603, &format!("可见性校验失败: {}", e)),
             }
-            match store.update_memory(memory_id, new_content, new_importance) {
+            match updated {
                 Ok(Some(old)) => {
                     let text = format!(
                         "已更新记忆: {}\n旧内容: {}\n新内容: {}",
@@ -5962,33 +6000,37 @@ pub fn build_mcp_router(state: Arc<AppState>) -> Router {
         .route("/favicon.ico", get(favicon_ico_handler));
 
     // 合并公开与受保护路由，再应用跨域/超时/并发限制
+    //
+    // CORS 只放行 Tauri WebView 源；默认不信任任意 localhost 页面。
+    // 修前放行 `http://localhost:*` / `http://127.0.0.1:*`：本机任意端口的
+    // 第三方网页都能跨源读写本服务（默认无 token 时可删除/导出全部记忆）。
+    // 本地前端开发需要跨源时，显式设置 `LRC_DEV_ORIGIN`（精确匹配）。
+    let dev_origin = std::env::var("LRC_DEV_ORIGIN")
+        .ok()
+        .map(|origin| origin.trim().to_string())
+        .filter(|origin| !origin.is_empty());
     Router::new()
         .merge(public_routes)
         .merge(protected_routes)
-        // v0.6.0 安全加固：CORS 从 permissive 收紧为显式白名单
-        // 允许本地开发服务器和桌面端访问，拒绝任意来源
         .layer(
             tower_http::cors::CorsLayer::new()
-                .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| {
-                    // 允许的来源：localhost 任意端口、127.0.0.1、tauri 协议
-                    // v0.6.0 P0 修复：Tauri 2.x Windows 使用 https://tauri.localhost 作为 WebView 源
-                    // v0.6.0 P1-2 修复：Tauri 2.x 默认 Windows/Android 使用 http://tauri.localhost
-                    if let Ok(s) = origin.to_str() {
-                        // v0.7.1 P2-2 修复：移除 http://0.0.0.0: 白名单
-                        // 0.0.0.0 不是真实客户端地址，允许其作为 Origin 存在安全风险
-                        // 仅允许 localhost、127.0.0.1 和 tauri 协议
-                        s.starts_with("http://localhost:")
-                            || s.starts_with("http://127.0.0.1:")
-                            || s.starts_with("https://localhost:")
-                            || s.starts_with("tauri://")
-                            || s == "https://tauri.localhost"
-                            || s.starts_with("https://tauri.localhost")
-                            || s == "http://tauri.localhost"
-                            || s.starts_with("http://tauri.localhost")
-                    } else {
-                        false
-                    }
-                }))
+                .allow_origin(tower_http::cors::AllowOrigin::predicate(
+                    move |origin, _| {
+                        let Ok(origin) = origin.to_str() else {
+                            return false;
+                        };
+                        // `tauri.localhost` 不是保留后缀：`https://tauri.localhost.attacker.com`
+                        // 也以该串开头，`starts_with("https://tauri.localhost")` 会把普通
+                        // 攻击者域名当成 Tauri 源放行（`AllowOrigin` 会原样回显请求 Origin）。
+                        // 故只接受精确源，或"精确源 + 端口"。
+                        origin.starts_with("tauri://")
+                            || origin == "https://tauri.localhost"
+                            || origin.starts_with("https://tauri.localhost:")
+                            || origin == "http://tauri.localhost"
+                            || origin.starts_with("http://tauri.localhost:")
+                            || dev_origin.as_deref() == Some(origin)
+                    },
+                ))
                 .allow_methods([
                     axum::http::Method::GET,
                     axum::http::Method::POST,

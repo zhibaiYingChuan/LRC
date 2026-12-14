@@ -7911,41 +7911,31 @@ impl<P: Persistence> MemoryStore<P> {
     ) -> Result<Option<Memory>, PersistenceError> {
         // 写者互斥由外层 `RwLock` 写锁保证（`SharedStore` 层）。
         let all = self.load_cached()?;
-        let mut found: Option<Memory> = None;
+        let Some(old) = all.iter().find(|m| m.id == id).map(|m| m.as_ref().clone()) else {
+            // 目标不存在：直接返回 None。修前会把**整库**原样传给
+            // `update_memories`，在 JSON 后端触发全库 journal 追加/压实，
+            // 在 Postgres 后端触发 N 次 UPSERT——更新一条不存在的数据不应写盘。
+            return Ok(None);
+        };
 
-        let updated: Vec<Memory> = all
-            .iter()
-            .map(|m| m.as_ref().clone())
-            .map(|mut m| {
-                if m.id == id {
-                    let old = m.clone();
-                    m.update_content(new_content.to_string());
-                    if let Some(imp) = new_importance {
-                        m.update_importance(imp);
-                    }
-                    found = Some(old);
-                    m
-                } else {
-                    m
-                }
-            })
-            .collect();
-
-        // 单端点原子写全量：update_memories 内部单次序列化 + tmp+rename，
-        // 消除旧 clear_memories+save_memories 两端点在 save 前崩溃丢全库的窗口（C05）。
-        self.persistence.update_memories(&updated)?;
-        if let Some(new_memory) = updated.iter().find(|memory| memory.id == id) {
-            if let Some(old_memory) = found.as_ref() {
-                self.replace_memory_in_index(old_memory, new_memory);
-            }
+        let mut updated = old.clone();
+        updated.update_content(new_content.to_string());
+        if let Some(imp) = new_importance {
+            updated.update_importance(imp);
         }
+
+        // 只落**变更的这一条**：`update_memories` 在 JSON 后端是增量追加，
+        // 在 Postgres 后端是单条 UPSERT；传全库会造成 O(N) 写放大。
+        self.persistence
+            .update_memories(std::slice::from_ref(&updated))?;
+        self.replace_memory_in_index(&old, &updated);
         // v0.11：正文已变更 ⇒ 强制重编码，避免语义检索继续用旧向量。
         #[cfg(feature = "ml")]
         crate::semantic_index::enqueue_force(id, new_content);
         // 更新后仅刷新记忆快照，保留已完成的增量索引。
         self.mark_cache_dirty_preserving_index();
 
-        Ok(found)
+        Ok(Some(old))
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -8173,45 +8163,42 @@ impl<P: Persistence> MemoryStore<P> {
         &self,
         filter: &ListFilter,
     ) -> Result<(Vec<Memory>, usize), PersistenceError> {
-        // ★ v0.9.13（建议二）：过滤/排序需要可变所有权，显式克隆一次（与修前同价）；
-        //   本接口是管理面，不在 enrich 热路径上。
-        let mut all: Vec<Memory> = self
-            .load_cached()?
-            .iter()
-            .map(|m| m.as_ref().clone())
-            .collect();
+        // 管理面列表：先按引用过滤/排序，只 clone 最终分页窗口。
+        // 修前即使 `limit=20` 也会 clone 全库并全量排序，大库下是无谓的 O(N) 分配。
+        let snapshot = self.load_cached()?;
         let privacy_ctx = filter.privacy_context.clone();
 
         // 过滤
-        all.retain(|m| {
-            if let Some(ref mt) = filter.memory_type {
-                if m.memory_type != *mt {
+        let mut filtered: Vec<&Memory> = snapshot
+            .iter()
+            .map(|m| m.as_ref())
+            .filter(|m| {
+                if let Some(ref mt) = filter.memory_type {
+                    if m.memory_type != *mt {
+                        return false;
+                    }
+                }
+                if let Some(ref proj) = filter.project {
+                    if m.project.as_deref() != Some(proj.as_str()) {
+                        return false;
+                    }
+                }
+                if !filter.tags.is_empty() && !filter.tags.iter().any(|t| m.tags.contains(t)) {
                     return false;
                 }
-            }
-            if let Some(ref proj) = filter.project {
-                if m.project.as_deref() != Some(proj.as_str()) {
+                // v0.11：过期记忆默认不出现在列表；导出 / 清理场景可显式 include_expired。
+                if !filter.include_expired && m.is_expired() {
                     return false;
                 }
-            }
-            if !filter.tags.is_empty() && !filter.tags.iter().any(|t| m.tags.contains(t)) {
-                return false;
-            }
-            // v0.11：过期记忆默认不出现在列表；导出 / 清理场景可显式 include_expired。
-            if !filter.include_expired && m.is_expired() {
-                return false;
-            }
-            // 隐私权限过滤（Section 3.3）
-            if !is_visible(m, &privacy_ctx) {
-                return false;
-            }
-            true
-        });
+                // 隐私权限过滤（Section 3.3）
+                is_visible(m, &privacy_ctx)
+            })
+            .collect();
 
-        let total = all.len();
+        let total = filtered.len();
 
         // 排序
-        all.sort_by(|a, b| {
+        filtered.sort_by(|a, b| {
             let cmp = match filter.sort_by {
                 SortBy::CreatedAt => a.created_at.cmp(&b.created_at),
                 SortBy::Importance => a.importance.value().cmp(&b.importance.value()),
@@ -8223,11 +8210,12 @@ impl<P: Persistence> MemoryStore<P> {
             }
         });
 
-        // 分页
-        let paged: Vec<Memory> = all
+        // 分页：只为窗口内的条目分配内存
+        let paged: Vec<Memory> = filtered
             .into_iter()
             .skip(filter.offset)
             .take(filter.limit)
+            .cloned()
             .collect();
 
         Ok((paged, total))

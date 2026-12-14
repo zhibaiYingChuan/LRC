@@ -68,6 +68,8 @@ const MAX_BACKUPS: usize = 4;
 
 /// 快照清单文件名。v0.11.1 起每份快照带清单，恢复时**只覆盖清单列出的文件**。
 const MANIFEST_FILE: &str = "manifest.json";
+/// 快照来源数据目录（用于保留策略按库分组；旧快照无此文件时归入同一组）。
+const SOURCE_FILE: &str = "source.txt";
 /// 清单格式版本。
 const MANIFEST_FORMAT_VERSION: u32 = 2;
 
@@ -87,9 +89,10 @@ const LEGACY_SNAPSHOT_FILES: [&str; 8] = [
 ];
 
 /// 核心快照：记忆 + 小型状态文件；语义向量与图边可在恢复后重建。
-const CORE_SNAPSHOT_FILES: [&str; 11] = [
+const CORE_SNAPSHOT_FILES: [&str; 12] = [
     "memories.json",
     "memories.journal.jsonl",
+    "memories.journal.jsonl.invalidated",
     "chunks.json",
     "archive.json",
     "audit.jsonl",
@@ -102,9 +105,10 @@ const CORE_SNAPSHOT_FILES: [&str; 11] = [
 ];
 
 /// 完整快照：核心 + 语义向量 + 图边（恢复后语义检索/联想不降级）。
-const FULL_SNAPSHOT_FILES: [&str; 15] = [
+const FULL_SNAPSHOT_FILES: [&str; 16] = [
     "memories.json",
     "memories.journal.jsonl",
+    "memories.journal.jsonl.invalidated",
     "chunks.json",
     "archive.json",
     "audit.jsonl",
@@ -396,6 +400,11 @@ fn create_backup_in(data_dir: &Path, root: &Path, mode: BackupMode) -> BackupRep
             .map_err(|e| LrcError::io(format!("序列化快照清单失败: {}", e)))?;
         fs::write(temp_dir.join(MANIFEST_FILE), manifest_bytes)
             .map_err(|e| LrcError::io(format!("写入快照清单失败: {}", e)))?;
+        fs::write(
+            temp_dir.join(SOURCE_FILE),
+            data_dir.to_string_lossy().as_bytes(),
+        )
+        .map_err(|e| LrcError::io(format!("写入快照来源失败: {}", e)))?;
         fs::rename(&temp_dir, &final_dir)
             .map_err(|e| LrcError::io(format!("提交快照失败: {}", e)))?;
         Ok(included)
@@ -471,23 +480,31 @@ fn count_memories_in_snapshot(snapshot: &Path) -> usize {
     ids.len()
 }
 
-/// 清理旧备份，保留最近 MAX_BACKUPS 份
+/// 清理旧备份，**按来源数据目录分组**各保留最近 MAX_BACKUPS 份。
 ///
-/// 按文件修改时间排序，删除最旧的超出部分。
+/// 修前是全局轮转：多个项目 / 多个 `--data-dir` 实例共用一个 `backups/` 目录时，
+/// A 项目仅有的快照会被 B 项目的新快照挤掉，用户却以为已经备份。
 fn cleanup_old_backups(backups_dir: &Path) -> usize {
-    let mut backups: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    use std::collections::HashMap;
+
+    let mut groups: HashMap<Option<String>, Vec<(PathBuf, std::time::SystemTime)>> = HashMap::new();
 
     if let Ok(entries) = fs::read_dir(backups_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            // 只处理 memories_*.json 文件
+            // 只处理 memories_*.json 文件与 *.snapshot 目录
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if (name.starts_with("memories_") && name.ends_with(".json"))
                     || name.ends_with(".snapshot")
                 {
                     if let Ok(meta) = entry.metadata() {
                         if let Ok(modified) = meta.modified() {
-                            backups.push((path, modified));
+                            // 旧快照没有 source.txt ⇒ 统一归入 None 组，行为与修前一致。
+                            let source = fs::read_to_string(path.join(SOURCE_FILE))
+                                .ok()
+                                .map(|value| value.trim().to_string())
+                                .filter(|value| !value.is_empty());
+                            groups.entry(source).or_default().push((path, modified));
                         }
                     }
                 }
@@ -495,23 +512,22 @@ fn cleanup_old_backups(backups_dir: &Path) -> usize {
         }
     }
 
-    if backups.len() <= MAX_BACKUPS {
-        return 0;
-    }
-
-    // 按修改时间降序排列（最新的在前）
-    backups.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
-
-    // 删除超出部分
     let mut removed = 0;
-    for (path, _) in backups.iter().skip(MAX_BACKUPS) {
-        let result = if path.is_dir() {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        };
-        if result.is_ok() {
-            removed += 1;
+    for (_, mut backups) in groups {
+        if backups.len() <= MAX_BACKUPS {
+            continue;
+        }
+        // 按修改时间降序排列（最新的在前）
+        backups.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        for (path, _) in backups.iter().skip(MAX_BACKUPS) {
+            let result = if path.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            };
+            if result.is_ok() {
+                removed += 1;
+            }
         }
     }
 
@@ -752,8 +768,13 @@ fn restore_backup_in(snapshot_path: &Path, allowed_root: &Path, data_dir: &Path)
             .map_err(|e| LrcError::io(format!("清理恢复回滚目录失败: {}", e)))?;
         // ★v0.11 P0：清除「日志作废」标记。若不清，`replay_journal` 见到该标记会
         // 删除刚恢复的 journal —— 恢复被静默撤销（旧快照无 journal 时尤其明显）。
+        // 但若快照本身包含该标记，说明快照就是"日志已作废"状态，必须保留，
+        // 否则会把快照里故意保留的残留 journal 重新纳入重放。
         let invalidated = data_dir.join("memories.journal.jsonl.invalidated");
-        if invalidated.exists() {
+        let marker_in_snapshot = files
+            .iter()
+            .any(|file| file == "memories.journal.jsonl.invalidated");
+        if !marker_in_snapshot && invalidated.exists() {
             fs::remove_file(&invalidated)
                 .map_err(|e| LrcError::io(format!("清除日志作废标记失败: {}", e)))?;
         }
@@ -919,6 +940,47 @@ mod tests {
         assert_eq!(remaining, MAX_BACKUPS, "应保留 {} 个备份", MAX_BACKUPS);
 
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    /// 回归：保留策略按来源数据目录分组，A 库的快照不得被 B 库挤掉。
+    #[test]
+    fn test_cleanup_keeps_max_per_source() {
+        let root = tempfile::TempDir::new().expect("临时目录");
+        let backups = root.path().join("backups");
+        fs::create_dir_all(&backups).unwrap();
+
+        let mut sources = Vec::new();
+        for name in ["source-a", "source-b"] {
+            let data_dir = root.path().join(name);
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::write(data_dir.join("memories.json"), "[]").unwrap();
+            sources.push((name, data_dir));
+        }
+
+        for _ in 0..6 {
+            for (_, data_dir) in &sources {
+                let report = create_backup_in(data_dir, &backups, BackupMode::Core);
+                assert!(report.success, "备份失败: {:?}", report.error);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for entry in fs::read_dir(&backups).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Ok(source) = fs::read_to_string(path.join(SOURCE_FILE)) {
+                    *counts.entry(source.trim().to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        assert_eq!(counts.len(), 2, "应识别两个来源");
+        for (source, count) in counts {
+            assert_eq!(
+                count, MAX_BACKUPS,
+                "来源 {source} 应各自保留 {MAX_BACKUPS} 份"
+            );
+        }
     }
 
     #[test]

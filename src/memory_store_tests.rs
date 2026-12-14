@@ -9577,6 +9577,48 @@ mod tests {
         );
     }
 
+    /// P1 回归：更新单条记忆只追加一条日志，不得把全库写一遍。
+    ///
+    /// 修前 `update_memory` 会 clone 全库并整体传给 `update_memories`，
+    /// JSON 后端因此每次更新都追加 N 行、很快触发整库压实。
+    #[test]
+    fn 更新单条记忆只追加一条日志() {
+        let (dir, store) = make_store();
+        for content in ["甲", "乙", "丙"] {
+            store
+                .remember(make_test_memory(content, MemoryType::Fact))
+                .expect("写入");
+        }
+        let journal = dir.path().join("memories.journal.jsonl");
+        let lines = |path: &std::path::Path| {
+            std::fs::read_to_string(path)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+        let before = lines(&journal);
+        let id = store
+            .list_memories(&crate::memory_store::ListFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .expect("列表")
+            .0
+            .iter()
+            .find(|m| m.content == "甲")
+            .expect("应存在")
+            .id
+            .clone();
+
+        store.update_memory(&id, "甲-已更新", None).expect("更新");
+
+        let after = lines(&journal);
+        assert_eq!(
+            after - before,
+            1,
+            "更新单条只应追加 1 行日志；修前会追加全库 N 行"
+        );
+    }
+
     /// 补算只改 `clip_vector`，不改变正文与版本号
     #[test]
     fn 多模态补算_只更新缺失向量且不动正文版本() {
