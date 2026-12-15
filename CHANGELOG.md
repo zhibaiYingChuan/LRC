@@ -7,25 +7,41 @@
 > 同一版本内**分日期的补充说明**一律用 `###` 子标题，例如 `### 0.9.8 同版本补充 · 2026-09-17`。
 > （历史欠账：`[0.9.8]` 曾出现 3 次、`[0.8.23]` 曾出现 2 次，已按本约定降级为子标题。）
 
+## [0.11.9] - 2026-12-16
+
+> 本版摘要：**宿主无关的会话上下文压缩**（REST / MCP / CLI 三入口 + 规则与桌面端接线），并修正 `context_distill` 去重复杂度。
+
+### 新增
+
+- **宿主无关会话上下文压缩**：新增 `src/context_compress.rs`（纯规则、零 LLM），
+  把长会话压成「system 原文 + 摘要 checkpoint（role=user）+ 最近消息」，
+  剥离 `reasoning`/`thinking` 字段，工具调用按 `tool_call_id` 配对并清理孤立 `tool` 结果，
+  超预算时先压摘要、再删最旧保留消息、最后截断单条消息。
+- **三个入口**：`POST /v1/context/compress`、MCP 工具 `compress_context`（第 17 个工具）、
+  CLI `lrc compress <messages.json|-> [--max-chars N] [--keep-recent N] [--no-keep-system] ...`；
+  不写库、不访问网络/文件，不拦截也不替换宿主自己的压缩。
+- **规则接线**：三份规则模板（`integrations/rules/`）与桌面端自动生成规则新增
+  「上下文压缩（可选）」说明与 `compress_context` 工具说明；同版本规则内容有增补时
+  也会合并升级（保留用户自定义内容）。
+
+### 改进
+
+- **请求体与错误契约**：`/v1/context/compress` 与 `/mcp` 请求体上限放宽到 32 MiB
+  （其余 `/v1` 端点仍为 2 MiB；与 CLI stdin 的 32 MiB 对齐），避免长会话/图片 base64
+  在进入压缩逻辑前被 413 拒绝；`JsonRejection` 统一 JSON 错误体并保留 400/413/415 语义；
+  多租户域下 `compress_context` 不要求 `user_id`/`session_id`。
+- **性能**：`context_distill` 去重由 `Vec` 线性扫描改为 `HashSet`，避免长对话 O(n²)。
+- **文档校正**：README / USER_GUIDE / 架构与旧方案文档统一工具数量（17 个）与
+  「不拦截/不替换宿主压缩 + 显式调用 compress」口径。
+
+### 兼容性
+
+- 现有 MCP 工具与 REST 契约只增不改；不调用 `compress_context` 的宿主行为不变。
+- 规则文件升级保持标记内替换，标记外用户自定义内容保留。
+
 ## [0.11.8] - 2026-11-30
 
 > 本版摘要：修复桌面端启动阶段闪退（健康检查进度 u8 溢出）与系统代理导致的 localhost 误判。
-
-### 0.11.8 未发布补充 · 2026-12-16
-
-- **宿主无关会话上下文压缩**：新增 `src/context_compress.rs`（纯规则、零 LLM），
-  把长会话压成「system 原文 + 摘要 checkpoint（role=user）+ 最近消息」，剥离
-  `reasoning`/`thinking` 字段，工具调用按 `tool_call_id` 配对并清理孤立 `tool` 结果，
-  超预算时先压摘要、再删最旧保留消息、最后截断单条消息。
-- **三个入口**：`POST /v1/context/compress`、MCP 工具 `compress_context`（第 17 个工具）、
-  CLI `lrc compress <messages.json|-> [--max-chars N] [--keep-recent N] ...`；
-  不写库、不访问网络/文件，不拦截也不替换宿主自己的压缩。
-  压缩请求体上限放宽到 32 MiB（仅该 `/v1` 子路由与 `/mcp`，其余 `/v1` 端点仍为 2 MiB），
-  与 CLI stdin 的 32 MiB 对齐，避免长会话/图片 base64 在进入压缩逻辑前被 413 拒绝。
-- **规则与文档接线**：三份规则模板（`integrations/rules/`）与桌面端自动生成规则新增
-  「上下文接近上限时用 `compress_context`」说明；README / USER_GUIDE / 架构文档 /
-  旧方案文档中的工具数量与「不接管压缩」口径已校正。
-- **性能**：`context_distill` 去重由 `Vec` 线性扫描改为 `HashSet`，避免长对话 O(n²)。
 
 ### 修复
 

@@ -668,7 +668,7 @@ fn parse_rules_version(content: &str) -> Option<String> {
 
 /// 判断现有规则文件是否需要更新。
 ///
-/// 文件版本低于当前版本 → 需要升级；同版本但模板内容有增补（例如 0.11.8 补记的
+/// 文件版本低于当前版本 → 需要升级；同版本但模板内容有增补（例如同版本补记的
 /// 规则 7 `compress_context`）→ 也需要更新，避免同版本既有用户永远收不到新规则；
 /// 文件版本高于当前版本 → 不回退降级。
 fn rules_need_update(existing: &str, generated: &str) -> bool {
@@ -3829,7 +3829,7 @@ mod tests {
         }
     }
 
-    /// 同版本规则文件内容有增补时必须能触发更新，否则 0.11.8 既有用户收不到规则 7。
+    /// 同版本规则文件内容有增补时必须能触发更新，否则同版本既有用户收不到规则 7。
     #[test]
     fn test_rules_need_update_detects_same_version_content_change() {
         let generated = AgentDetectorRegistry::generate_ai_rules_content("trae-cn");
