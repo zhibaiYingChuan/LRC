@@ -22,7 +22,7 @@ use crate::{
 use crate::errors::{LrcError, LrcResult};
 use crate::lock_ext::{LockExt, MutexExt};
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Json},
@@ -42,6 +42,13 @@ use tokio::sync::{Mutex, RwLock};
 
 const SEARCH_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const SEARCH_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `/mcp` 请求体上限（2026-12-16）。
+///
+/// `compress_context` 会携带整段长会话消息（可能含工具长输出或图片 base64），
+/// axum 默认 2 MiB 会在进入 MCP 分发前直接 413。与 CLI stdin 和 REST
+/// `/v1/context/compress` 的 32 MiB 对齐；`/mcp` 仍受 Bearer Token 鉴权保护。
+const MCP_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum SearchError {
@@ -439,7 +446,9 @@ fn context_instructions() -> String {
    或产生跨会话约定时，立即 `remember`，不要等到会话结束。
 
 4. 上下文接近窗口上限时，先调用 `recall` 取回关键决策，再继续；
-   不要依赖宿主的自动摘要（它会丢失约束与指代锚点）。
+   不要依赖宿主的自动摘要（它会丢失约束与指代锚点）。若宿主允许你主动
+   管理上下文，可用 `compress_context` 把较早消息压成摘要 checkpoint +
+   最近消息后再继续（不写库、零 LLM，推理字段自动丢弃）。
 
 5. 检索结果为空时，才允许回退到内置搜索；回退时必须在回复中说明
    "LRC 未命中，已回退内置搜索"。
@@ -936,13 +945,49 @@ fn handle_tools_list(id: Option<serde_json::Value>) -> JsonRpcResponse {
                 required: vec![],
             },
         },
+        ToolDefinition {
+            name: "compress_context".into(),
+            description: "会话上下文压缩 — 输入一段会话消息列表，按确定性规则压成「摘要 checkpoint + 最近消息」，返回可直接回灌模型的压缩消息、摘要文本、提炼事实与压缩前后统计。适用于任意宿主在长会话接近上下文上限时主动压缩当前会话（不依赖宿主自带压缩钩子）。不写库、零 LLM 调用：较早消息用规则提炼保留决策/约束/结论/报错与工具一行摘要，推理字段(reasoning/thinking)一律丢弃，system 原文与最近 N 条保留。单次最多 5000 条消息；每条消息必须带非空 role。".into(),
+            input_schema: ToolInputSchema {
+                schema_type: "object".into(),
+                properties: serde_json::json!({
+                    "messages": {
+                        "type": "array",
+                        "description": "会话消息列表（OpenAI 风格 role/content，兼容多段数组与 reasoning 字段）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "role": { "type": "string", "description": "system | developer | user | assistant | tool | 其他" },
+                                "content": { "description": "字符串或多段数组（text / image_url 等）" },
+                                "name": { "type": "string", "description": "可选：工具名（role=tool）" },
+                                "tool_call_id": { "type": "string", "description": "可选：工具调用 ID" },
+                                "is_error": { "type": "boolean", "description": "可选：工具结果是否为错误" }
+                            },
+                            "required": ["role"]
+                        }
+                    },
+                    "max_chars": { "type": "integer", "description": "压缩后文本总字符预算（默认 48000）" },
+                    "keep_recent": { "type": "integer", "description": "保留最近 N 条原始消息（默认 6；最近 1 条始终保留）" },
+                    "keep_system": { "type": "boolean", "description": "是否原文保留 system/developer 消息（默认 true）" },
+                    "max_summary_chars": { "type": "integer", "description": "摘要文本上限（默认 8000）" },
+                    "max_recent_message_chars": { "type": "integer", "description": "保留区单条消息字符上限（默认 12000）" },
+                    "max_facts": { "type": "integer", "description": "从旧消息提炼的事实条数上限（默认 24）" }
+                }),
+                required: vec!["messages".into()],
+            },
+        },
     ];
 
-    // ★v0.11：所有工具统一声明归属参数。
+    // ★v0.11：所有记忆库工具统一声明归属参数。
     // 多租户域 `enforce_mcp_scope` 强制要求 user_id/session_id；若 schema 不声明，
     // AI 客户端不会主动传，所有读/写调用会稳定 -32602（工具在 MT 下不可用）。
+    // 例外：compress_context 是纯计算工具，不读写记忆库、不受租户 scope 约束，
+    // 不注入「多租户域必填 user_id」的错误说明（与 README 口径一致）。
     let mut tools = tools;
     for tool in &mut tools {
+        if tool.name == "compress_context" {
+            continue;
+        }
         if let Some(map) = tool.input_schema.properties.as_object_mut() {
             map.entry("user_id").or_insert_with(|| {
                 serde_json::json!({
@@ -3504,6 +3549,100 @@ async fn handle_tools_call(
             }
         }
 
+        // === 上下文压缩（任意宿主可调用，不依赖宿主压缩钩子）===
+        "compress_context" => {
+            let messages_value = arguments
+                .get("messages")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let messages = match serde_json::from_value::<
+                Vec<crate::context_compress::CompressMessage>,
+            >(messages_value)
+            {
+                Ok(messages) => messages,
+                Err(e) => return make_error(id, -32602, &format!("messages 格式非法: {e}")),
+            };
+            if messages.is_empty() {
+                return make_error(id, -32602, "messages 不能为空");
+            }
+            if messages.len() > crate::context_compress::MAX_INPUT_MESSAGES {
+                return make_error(
+                    id,
+                    -32602,
+                    &format!(
+                        "单次最多压缩 {} 条消息，实际 {} 条",
+                        crate::context_compress::MAX_INPUT_MESSAGES,
+                        messages.len()
+                    ),
+                );
+            }
+            if messages
+                .iter()
+                .any(|message| message.role.trim().is_empty())
+            {
+                return make_error(id, -32602, "每条消息必须带非空 role");
+            }
+            // 严格类型校验：参数存在但类型不对（如 keep_system:"false"、max_chars:-1）
+            // 必须 -32602，而不是静默回退默认值——否则调用方以为参数已生效。
+            let mut config = crate::context_compress::CompressConfig::default();
+            let apply_usize = |key: &str, slot: &mut usize| -> Result<(), String> {
+                match arguments.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(()),
+                    Some(value) => {
+                        let parsed = value
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| format!("{key} 需要非负整数"))?;
+                        *slot = parsed;
+                        Ok(())
+                    }
+                }
+            };
+            for (key, slot) in [
+                ("max_chars", &mut config.max_chars),
+                ("keep_recent", &mut config.keep_recent),
+                ("max_summary_chars", &mut config.max_summary_chars),
+                (
+                    "max_recent_message_chars",
+                    &mut config.max_recent_message_chars,
+                ),
+                ("max_facts", &mut config.max_facts),
+            ] {
+                if let Err(message) = apply_usize(key, slot) {
+                    return make_error(id, -32602, &message);
+                }
+            }
+            match arguments.get("keep_system") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(value) => match value.as_bool() {
+                    Some(flag) => config.keep_system = flag,
+                    None => return make_error(id, -32602, "keep_system 需要布尔值 true/false"),
+                },
+            }
+            // 纯 CPU（规则提炼 + 文本统计）：放阻塞线程池，与 REST 共用同一实现。
+            let result = match tokio::task::spawn_blocking(move || {
+                crate::context_compress::compress_messages(&messages, &config)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(e) => return make_error(id, -32603, &format!("压缩任务异常终止: {e}")),
+            };
+            let text = match serde_json::to_string_pretty(&result) {
+                Ok(text) => text,
+                Err(e) => {
+                    return make_error(id, -32603, &format!("序列化压缩结果失败: {e}"));
+                }
+            };
+            let call_result = ToolCallResult {
+                content: vec![TextContent {
+                    content_type: "text".into(),
+                    text,
+                }],
+            };
+            make_response(id, to_json_value_safe(&call_result))
+        }
+
         "memory_stats" => {
             // v0.9.11（G4 / CR-11）：有界取锁
             let store = state.memory_store.read().await;
@@ -5947,11 +6086,16 @@ pub fn build_mcp_router(state: Arc<AppState>) -> Router {
     )
     .into_service();
 
+    // `/mcp` 单独放宽请求体上限（compress_context 需要携带长会话）；默认 2 MiB 会误拒。
+    let mcp_routes = Router::new()
+        .route("/mcp", post(mcp_handler))
+        .layer(DefaultBodyLimit::max(MCP_MAX_BODY_BYTES));
+
     // 受保护路由：/v1 API、/mcp 与仪表盘数据 API 需要 Bearer Token 认证。
     // 注意：使用 route_layer 而非 layer——layer 会改变 Request body 泛型，
     // 导致后续 merge 出现类型不匹配；route_layer 保持泛型不变，可安全合并。
     let protected_routes = Router::new()
-        .route("/mcp", post(mcp_handler))
+        .merge(mcp_routes)
         .nest_service("/v1", v1_service) // 将 v1 API 嵌套在 /v1 路径下
         // P2-11（2026-10-30）：仪表盘页面与根重定向**移入公开路由**。
         // 此前它们与 /v1 共用同一 route_layer ⇒ 一旦设置 LRC_API_TOKEN
@@ -7201,8 +7345,8 @@ mod tests {
             .expect("tools/list 响应中 tools 应为数组，检查工具注册逻辑");
         assert_eq!(
             tools.len(),
-            16,
-            "应注册 16 个工具（9 个记忆 + 2 个代码 + 5 个新增，含 absorb）"
+            17,
+            "应注册 17 个工具（含 absorb 与 compress_context）"
         );
 
         // 验证记忆工具存在
@@ -7266,6 +7410,22 @@ mod tests {
         assert!(
             tool_names.contains(&"absorb"),
             "缺少 absorb 工具（任务结束自动沉淀的 MCP 兜底通道）"
+        );
+        assert!(
+            tool_names.contains(&"compress_context"),
+            "缺少 compress_context 工具（宿主无关的会话上下文压缩）"
+        );
+
+        // compress_context 是纯计算工具：schema 不应注入多租户必填的 user_id
+        let compress_tool = tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some("compress_context"))
+            .expect("应存在 compress_context 工具");
+        assert!(
+            compress_tool["inputSchema"]["properties"]
+                .get("user_id")
+                .is_none(),
+            "compress_context 不应声明多租户必填 user_id：{compress_tool}"
         );
     }
 
@@ -7532,6 +7692,138 @@ mod tests {
         let json = to_json(&resp);
         assert!(json["error"].is_object(), "空输入应返回错误");
         assert_eq!(json["error"]["code"], -32602);
+    }
+
+    // ---- compress_context 上下文压缩工具测试 ----
+
+    #[tokio::test]
+    async fn test_compress_context_tool_returns_summary_and_recent() {
+        let state = test_state();
+        let filler = "旧工具输出".repeat(300);
+        let params = serde_json::json!({
+            "name": "compress_context",
+            "arguments": {
+                "messages": [
+                    {"role": "system", "content": "你是编程助手"},
+                    {"role": "user", "content": "重构存储层"},
+                    {"role": "assistant", "content": "我们决定用 RwLock 替代 Mutex，因为需要读并发。"},
+                    {"role": "tool", "name": "Read", "content": filler},
+                    {"role": "user", "content": "继续"},
+                    {"role": "assistant", "content": "好的"}
+                ],
+                "keep_recent": 2,
+                "max_chars": 2000
+            }
+        });
+        let resp =
+            handle_tools_call(&state, &params, Some(serde_json::Value::Number(401.into()))).await;
+        let json = to_json(&resp);
+        let text = json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("compress_context 应返回文本结果");
+        let result: serde_json::Value = serde_json::from_str(text).expect("结果应为 JSON");
+        assert!(
+            result["summary"].as_str().unwrap_or("").contains("RwLock"),
+            "摘要应包含提炼出的决策：{text}"
+        );
+        assert!(
+            result["stats"]["saved_chars"].as_u64().unwrap_or(0) > 0,
+            "应报告节省字符数：{text}"
+        );
+        let compressed_len = result["messages"].as_array().map(|a| a.len()).unwrap_or(0);
+        assert!(
+            compressed_len >= 3,
+            "应保留 system + 摘要 checkpoint + 最近消息：{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compress_context_respects_keep_system_false() {
+        let state = test_state();
+        let params = serde_json::json!({
+            "name": "compress_context",
+            "arguments": {
+                "messages": [
+                    {"role": "system", "content": "SYSTEM-RULES"},
+                    {"role": "user", "content": "问题"},
+                    {"role": "assistant", "content": "回答"}
+                ],
+                "keep_system": false,
+                "keep_recent": 2
+            }
+        });
+        let resp =
+            handle_tools_call(&state, &params, Some(serde_json::Value::Number(407.into()))).await;
+        let json = to_json(&resp);
+        let text = json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("compress_context 应返回文本结果");
+        let result: serde_json::Value = serde_json::from_str(text).expect("结果应为 JSON");
+        let messages = result["messages"].as_array().expect("messages 应为数组");
+        assert!(
+            messages.iter().all(|m| m["role"] != "system"),
+            "keep_system=false 不应固定保留 system 原文：{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compress_context_requires_messages() {
+        let state = test_state();
+        let params = serde_json::json!({
+            "name": "compress_context",
+            "arguments": { "messages": [] }
+        });
+        let resp =
+            handle_tools_call(&state, &params, Some(serde_json::Value::Number(402.into()))).await;
+        let json = to_json(&resp);
+        assert!(json["error"].is_object(), "空 messages 应返回错误");
+        assert_eq!(json["error"]["code"], -32602);
+
+        // 缺 role 的消息
+        let params = serde_json::json!({
+            "name": "compress_context",
+            "arguments": { "messages": [{ "content": "没有 role" }] }
+        });
+        let resp =
+            handle_tools_call(&state, &params, Some(serde_json::Value::Number(403.into()))).await;
+        let json = to_json(&resp);
+        assert_eq!(json["error"]["code"], -32602, "{json}");
+
+        // 参数类型错误必须报错而不是静默回退默认值
+        let params = serde_json::json!({
+            "name": "compress_context",
+            "arguments": {
+                "messages": [{ "role": "user", "content": "hi" }],
+                "keep_system": "false"
+            }
+        });
+        let resp =
+            handle_tools_call(&state, &params, Some(serde_json::Value::Number(404.into()))).await;
+        let json = to_json(&resp);
+        assert_eq!(json["error"]["code"], -32602, "{json}");
+
+        // messages 非数组
+        let params = serde_json::json!({
+            "name": "compress_context",
+            "arguments": { "messages": "not-an-array" }
+        });
+        let resp =
+            handle_tools_call(&state, &params, Some(serde_json::Value::Number(405.into()))).await;
+        let json = to_json(&resp);
+        assert_eq!(json["error"]["code"], -32602, "{json}");
+
+        // 超过 5000 条上限
+        let many: Vec<serde_json::Value> = (0..5001)
+            .map(|_| serde_json::json!({ "role": "user", "content": "x" }))
+            .collect();
+        let params = serde_json::json!({
+            "name": "compress_context",
+            "arguments": { "messages": many }
+        });
+        let resp =
+            handle_tools_call(&state, &params, Some(serde_json::Value::Number(406.into()))).await;
+        let json = to_json(&resp);
+        assert_eq!(json["error"]["code"], -32602, "{json}");
     }
 
     // ---- recall 记忆检索工具测试 ----

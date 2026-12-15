@@ -48,6 +48,10 @@ if [ -z "$TRANSCRIPT" ] || [ ! -f "$TRANSCRIPT" ]; then
 fi
 
 # ---- 2) 优先走提炼接口（P1-1 提供；未实现时返回 404，走降级） ----
+# 边界：PreCompact 钩子只拿到 transcript_path（宿主原始 JSONL，不是 OpenAI 消息数组），
+# 因此这里保持 distill + migrate（把结论迁入 LRC）；压缩后的可回灌消息由宿主自己生成。
+# 需要显式压缩消息列表时，由会话内模型/调用方主动调用 compress_context
+# 或 POST /v1/context/compress（CLI: lrc compress），LRC 不拦截宿主压缩。
 DISTILLED=""
 DISTILLED="$(lrc_post /v1/context/distill \
   "$(jq -n --arg p "$TRANSCRIPT" --arg proj "$LRC_PROJECT" --argjson n "$MAX_ITEMS" \

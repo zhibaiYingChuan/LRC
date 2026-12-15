@@ -666,6 +666,26 @@ fn parse_rules_version(content: &str) -> Option<String> {
     None
 }
 
+/// 判断现有规则文件是否需要更新。
+///
+/// 文件版本低于当前版本 → 需要升级；同版本但模板内容有增补（例如 0.11.8 补记的
+/// 规则 7 `compress_context`）→ 也需要更新，避免同版本既有用户永远收不到新规则；
+/// 文件版本高于当前版本 → 不回退降级。
+fn rules_need_update(existing: &str, generated: &str) -> bool {
+    match parse_rules_version(existing) {
+        Some(version) => match compare_versions(&version, LRC_RULES_VERSION) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => {
+                let (merged, _) =
+                    crate::universal_integrations::merge_rules(existing, generated);
+                merged != existing
+            }
+        },
+        None => true,
+    }
+}
+
 /// v0.8.0 "归一"：语义化版本比较
 ///
 /// 将 "0.8.0" 和 "0.5.12" 这样的版本号比较大小。
@@ -2736,12 +2756,8 @@ impl AgentDetectorRegistry {
                 let (version, needs_update) = if exists {
                     let content = std::fs::read_to_string(&rules_path).unwrap_or_default();
                     let ver = parse_rules_version(&content);
-                    let needs = match &ver {
-                        Some(v) => {
-                            compare_versions(v, LRC_RULES_VERSION) == std::cmp::Ordering::Less
-                        }
-                        None => true, // 无法解析版本，需要更新
-                    };
+                    let needs =
+                        rules_need_update(&content, &Self::generate_ai_rules_content(t.id));
                     (ver, needs)
                 } else {
                     (None, true) // 文件不存在，需要创建
@@ -3337,6 +3353,20 @@ recall(query="<模块名或关键词>", top_k=3)
 
 ---
 
+### 规则 7：上下文接近上限时用 `compress_context` 压缩（可选）
+
+当上下文接近窗口上限、需要压缩长会话时，调用 `compress_context`：
+
+- 输入 OpenAI 风格消息数组（`messages`），可选 `max_chars`（默认 48000）、`keep_recent`（默认 6）、
+  `keep_system`、`max_summary_chars`、`max_recent_message_chars`、`max_facts`；
+- 返回「system 原文 + 摘要 checkpoint + 最近消息」的可回灌 `messages`、摘要 `summary`、
+  可再交给 `absorb` 的 `facts` 与统计 `stats`；
+- 没有 MCP 时可用 REST `POST /v1/context/compress` 或 `lrc compress <messages.json|-> --json`；
+- LRC 不拦截、不替换宿主的压缩动作；压缩只生成有损 checkpoint，
+  关键结论仍必须靠 `remember` / `[LRC]` 沉淀与 `recall` 取回。
+
+---
+
 ### v0.6.0~v0.8.0 新功能说明
 
 **v0.6.0 合成引擎与道同构度**：
@@ -3371,6 +3401,7 @@ recall(query="<模块名或关键词>", top_k=3)
 | `update_memory` | 更新已有记忆 | memory_id（记忆 ID）、content（新内容） |
 | `forget` | 删除记忆 | memory_id（记忆 ID） |
 | `list_memories` | 列出记忆库 | 支持分页、过滤、排序 |
+| `compress_context` | 压缩长会话上下文（纯计算，不写库） | messages（OpenAI 风格消息数组）、max_chars、keep_recent、keep_system、max_summary_chars、max_recent_message_chars、max_facts |
 
 **记忆类型**：
 - `code_context` — 代码位置和结构（如"路由模块位于 routes.rs，核心函数 setup_routes()"）
@@ -3518,32 +3549,43 @@ AI：已记录登录 API 到记忆库
                 )
             })?;
 
-            // 解析现有规则文件的版本号
-            let file_version = parse_rules_version(&existing);
-            if let Some(ref ver) = file_version {
-                if compare_versions(ver, LRC_RULES_VERSION) != std::cmp::Ordering::Less {
+            // 版本升级或同版本内容增补都走合并；版本更高的文件不降级。
+            if !rules_need_update(&existing, &lrc_rules) {
+                tracing::info!(
+                    "[AI规则] {} — 规则文件无需更新（版本 {}），跳过: {}",
+                    tool_id,
+                    parse_rules_version(&existing).unwrap_or_else(|| "未知".to_string()),
+                    rules_path.display()
+                );
+                return Ok(());
+            }
+            match parse_rules_version(&existing) {
+                Some(ref ver)
+                    if compare_versions(ver, LRC_RULES_VERSION) == std::cmp::Ordering::Less =>
+                {
                     tracing::info!(
-                        "[AI规则] {} — 规则文件版本 {} 已是最新（{}），跳过: {}",
+                        "[AI规则] {} — 规则文件版本 {} 低于当前版本 {}，开始升级: {}",
                         tool_id,
                         ver,
                         LRC_RULES_VERSION,
                         rules_path.display()
                     );
-                    return Ok(());
                 }
-                tracing::info!(
-                    "[AI规则] {} — 规则文件版本 {} 低于当前版本 {}，开始升级: {}",
-                    tool_id,
-                    ver,
-                    LRC_RULES_VERSION,
-                    rules_path.display()
-                );
-            } else {
-                tracing::warn!(
-                    "[AI规则] {} — 无法解析规则文件版本，按标记合并（保留用户内容）: {}",
-                    tool_id,
-                    rules_path.display()
-                );
+                Some(ref ver) => {
+                    tracing::info!(
+                        "[AI规则] {} — 规则文件版本 {} 相同但规则内容有增补，开始合并: {}",
+                        tool_id,
+                        ver,
+                        rules_path.display()
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        "[AI规则] {} — 无法解析规则文件版本，按标记合并（保留用户内容）: {}",
+                        tool_id,
+                        rules_path.display()
+                    );
+                }
             }
 
             // 升级前备份旧文件（覆盖 .bak，保留最近一次）
@@ -3751,6 +3793,75 @@ mod tests {
         assert!(
             content.contains("不是内容相似") || content.contains("相似度反推"),
             "规则文件缺少「联想依据是共同经历、不是相似度」的说明"
+        );
+    }
+
+    /// 规则文件必须分发上下文压缩能力（与 event_id 同类的「分发必须存在」测试）
+    ///
+    /// 能力在服务端存在但规则没写，AI 就无从知晓可以调用；
+    /// 同时固化边界：LRC 不拦截宿主压缩，只做显式调用的有损 checkpoint。
+    #[test]
+    fn test_rules_content_distributes_compress_context() {
+        for tool_id in ["trae-cn", "cursor", "claude-desktop", "cline", "vscode"] {
+            let content = AgentDetectorRegistry::generate_ai_rules_content(tool_id);
+            assert!(
+                content.contains("### 规则 7"),
+                "{} 的规则文件缺少『规则 7』（上下文压缩说明）",
+                tool_id
+            );
+            assert!(
+                content.contains("compress_context"),
+                "{} 的规则文件未提及 compress_context",
+                tool_id
+            );
+            assert!(
+                content.contains("不拦截"),
+                "{} 的规则文件缺少「不拦截宿主压缩」的边界说明",
+                tool_id
+            );
+            let tool_table = segment(&content, "### 记忆工具说明", "**记忆类型**")
+                .expect("规则文件缺少『记忆工具说明』段落");
+            assert!(
+                tool_table.contains("compress_context"),
+                "{} 的『记忆工具说明』表未列 compress_context",
+                tool_id
+            );
+        }
+    }
+
+    /// 同版本规则文件内容有增补时必须能触发更新，否则 0.11.8 既有用户收不到规则 7。
+    #[test]
+    fn test_rules_need_update_detects_same_version_content_change() {
+        let generated = AgentDetectorRegistry::generate_ai_rules_content("trae-cn");
+        assert!(
+            !rules_need_update(&generated, &generated),
+            "完整模板且版本一致应无需更新"
+        );
+
+        // 模拟同版本的旧规则文件：缺少规则 7
+        let old_without_rule7 = generated.replace(
+            "### 规则 7：上下文接近上限时用 `compress_context` 压缩（可选）",
+            "### 规则 7：已移除",
+        );
+        assert!(
+            rules_need_update(&old_without_rule7, &generated),
+            "同版本但内容缺规则 7 时应触发更新"
+        );
+
+        // 更高版本的规则文件不回退降级
+        let higher = generated.replace(
+            &format!("LRC_RULES_VERSION: {}", LRC_RULES_VERSION),
+            "LRC_RULES_VERSION: 99.0.0",
+        );
+        assert!(
+            !rules_need_update(&higher, &generated),
+            "更高版本规则文件不得降级"
+        );
+
+        // 无版本标记的旧文件仍按内容合并升级
+        assert!(
+            rules_need_update("# 用户自定义规则\n", &generated),
+            "无版本标记的旧文件应触发更新/合并"
         );
     }
 

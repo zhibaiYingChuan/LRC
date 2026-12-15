@@ -69,3 +69,11 @@
 - 已被用户 `forget` / `correct` 的内容**禁止**再写回。
 - 本轮已用 `remember` 显式写入的内容，不要在块里重复。
 - 该块是自动沉淀的**唯一高置信信号**；缺失时 LRC 回退到规则提炼，精度明显下降。
+
+## 六、上下文压缩（可选）
+
+需要压缩长会话（上下文接近窗口上限）时，可调用 LRC 的 `mcp_lrc-memory_compress_context`
+（没有 MCP 时用 REST `POST /v1/context/compress`，只有 shell 时用 `lrc compress <messages.json|-> --json`）：
+输入 OpenAI 风格消息数组，返回「system 原文 + 摘要 checkpoint + 最近消息」的可回灌消息列表，
+其中 `facts` 可再交给 `mcp_lrc-memory_absorb`。LRC 不拦截、不替换宿主的压缩动作；
+压缩只生成有损 checkpoint，关键结论仍**必须**靠 `mcp_lrc-memory_remember` / `[LRC]` 沉淀与 `mcp_lrc-memory_recall` 取回。

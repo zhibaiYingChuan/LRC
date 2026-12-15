@@ -44,6 +44,8 @@
 //! - 本模块**不写库**、不访问网络、不读文件。输入是 `&str`，输出是 `Vec<DistilledItem>`。
 //! - 误判的代价由调用方控制：`importance` 随分数递增，低分条目可被人工清理。
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 /// 一条提炼结果（尚未写入 LRC）。
@@ -313,7 +315,7 @@ const QUESTION_PREFIXES: &[&str] = &[
 pub fn distill_transcript(text: &str, config: &DistillConfig) -> Vec<DistilledItem> {
     let turns = split_turns(text);
     let mut scored: Vec<(f32, usize, DistilledItem)> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     // ① 轮次级：整块报错日志 → **整块**留存。
     //
@@ -321,10 +323,9 @@ pub fn distill_transcript(text: &str, config: &DistillConfig) -> Vec<DistilledIt
     // 逐句切会把上下文切碎，留下的每一行都不可读。整块留存才有回溯价值。
     for (line_idx, block) in extract_error_blocks(text, config.max_error_blocks, config.max_chars) {
         let key = normalize_key(&block);
-        if seen.iter().any(|k| k == &key) {
+        if !seen.insert(key) {
             continue;
         }
-        seen.push(key);
         scored.push((
             4.0,
             line_idx,
@@ -351,8 +352,7 @@ pub fn distill_transcript(text: &str, config: &DistillConfig) -> Vec<DistilledIt
             let char_count = trimmed.chars().count();
             if char_count >= config.min_chars && !is_markdown_noise(trimmed) {
                 let key = normalize_key(trimmed);
-                if !seen.iter().any(|k| k == &key) {
-                    seen.push(key);
+                if seen.insert(key) {
                     let body = truncate_chars(trimmed, config.max_chars);
                     let mut tags = vec![kind.tag().to_string(), "distilled".to_string()];
                     if contains_any(trimmed, ANCHOR_WORDS) {
@@ -408,10 +408,9 @@ pub fn distill_transcript(text: &str, config: &DistillConfig) -> Vec<DistilledIt
 
             // 去重：同一结论在对话里常被复述多次，只留第一次出现的位置。
             let key = normalize_key(trimmed);
-            if seen.iter().any(|k| k == &key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
 
             let body = truncate_chars(trimmed, config.max_chars);
             let mut tags = vec![kind.tag().to_string(), "distilled".to_string()];

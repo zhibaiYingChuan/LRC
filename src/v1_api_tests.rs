@@ -7114,6 +7114,209 @@ mod context_endpoints_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // /context/compress —— 宿主无关的会话上下文压缩（不写库、零 LLM）
+    #[tokio::test]
+    async fn compress_returns_summary_and_keeps_recent() {
+        let dir = temp_dir("ctx_compress");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+        let filler = "过程输出。".repeat(200);
+
+        let (status, body) = post_json(
+            app,
+            "/context/compress",
+            serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": "你是助手"},
+                    {"role": "user", "content": "重构存储层"},
+                    {"role": "assistant", "content": "我们决定用 RwLock 替代 Mutex，因为需要读并发。"},
+                    {"role": "tool", "name": "Read", "content": filler},
+                    {"role": "user", "content": "继续"},
+                    {"role": "assistant", "content": "好的"}
+                ],
+                "keep_recent": 2,
+                "max_chars": 2000
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "压缩应成功：{body}");
+        let messages = body["messages"].as_array().expect("messages 应为数组");
+        assert_eq!(messages[0]["role"], "system", "system 原文应保留：{body}");
+        assert_eq!(
+            messages.last().unwrap()["content"],
+            "好的",
+            "最近消息应保留：{body}"
+        );
+        assert!(
+            body["summary"].as_str().unwrap_or("").contains("RwLock"),
+            "摘要应保留规则提炼出的决策：{body}"
+        );
+        assert!(
+            body["stats"]["saved_chars"].as_u64().unwrap_or(0) > 0,
+            "应报告节省字符数：{body}"
+        );
+        assert!(
+            body["stats"]["original_chars"].as_u64().unwrap_or(0)
+                > body["stats"]["compressed_chars"].as_u64().unwrap_or(0),
+            "压缩后字符应小于原文：{body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// keep_system=false 时不固定保留 system 原文（仍按普通消息参与摘要/淘汰）。
+    #[tokio::test]
+    async fn compress_respects_keep_system_false() {
+        let dir = temp_dir("ctx_compress_no_system");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        let (status, body) = post_json(
+            app,
+            "/context/compress",
+            serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": "SYSTEM-RULES"},
+                    {"role": "user", "content": "问题"},
+                    {"role": "assistant", "content": "回答"}
+                ],
+                "keep_system": false,
+                "keep_recent": 2
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let messages = body["messages"].as_array().expect("messages 应为数组");
+        assert!(
+            messages.iter().all(|m| m["role"] != "system"),
+            "keep_system=false 不应固定保留 system 原文：{body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 压缩请求体可超过全局 2 MiB 上限（长会话/图片 base64），仅该子路由放宽。
+    #[tokio::test]
+    async fn compress_accepts_body_larger_than_default_v1_limit() {
+        let dir = temp_dir("ctx_compress_large_body");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+        let big = "x".repeat(crate::v1_api::V1_MAX_REQUEST_BODY_BYTES + 1024);
+
+        let (status, body) = post_json(
+            app,
+            "/context/compress",
+            serde_json::json!({
+                "messages": [{"role": "user", "content": big}],
+                "keep_recent": 1,
+                "max_chars": 48000,
+                "max_recent_message_chars": 8000
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "超过全局 2 MiB 的压缩请求应被 `/context/compress` 子路由上限放行：{body}"
+        );
+        assert!(
+            body["stats"]["compressed_chars"].as_u64().unwrap_or(0) < 20_000,
+            "预算应收敛超长内容：{body}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空消息列表 ⇒ 400 且错误码可判别。
+    #[tokio::test]
+    async fn compress_rejects_empty_messages() {
+        let dir = temp_dir("ctx_compress_empty");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/compress",
+            serde_json::json!({ "messages": [] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        // `"messages": null` 也必须落到统一的 400 invalid_input（而不是 422 提取器错误）
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/compress",
+            serde_json::json!({ "messages": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        // 缺 role 的消息必须被拒
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/compress",
+            serde_json::json!({ "messages": [{ "content": "没有 role" }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        // 缺 messages 字段与类型错误也必须是统一 400 invalid_input（不是 422 纯文本）
+        let (status, body) =
+            post_json(app.clone(), "/context/compress", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/compress",
+            serde_json::json!({ "messages": [1] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/compress",
+            serde_json::json!({ "messages": [{ "role": 123, "content": "x" }] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        // 非 JSON Content-Type 保留 415 语义，只把响应体统一为 JSON 错误码
+        let request = Request::builder()
+            .method("POST")
+            .uri("/context/compress")
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.clone().into_service().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "unsupported_media_type", "{body}");
+
+        // 超过 5000 条上限必须被拒
+        let many: Vec<serde_json::Value> = (0..5001)
+            .map(|_| serde_json::json!({ "role": "user", "content": "x" }))
+            .collect();
+        let (status, body) = post_json(
+            app,
+            "/context/compress",
+            serde_json::json!({ "messages": many }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "too_many_messages", "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 迁移**幂等**：同一批条目写两次，第二次必须走合并而非新增。
     #[tokio::test]
     async fn migrate_is_idempotent() {

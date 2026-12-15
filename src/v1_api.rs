@@ -43,7 +43,7 @@ use crate::persistence::Persistence;
 use crate::server::{safe_code_search, safe_recent_code_search, IndexedCodebase, SearchError};
 use crate::{LlmApiConfig, RecallResult};
 use axum::{
-    extract::{DefaultBodyLimit, Path as AxumPath, Query},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path as AxumPath, Query},
     http::{header, StatusCode},
     response::Json,
     routing::{delete, get, post},
@@ -2276,6 +2276,66 @@ pub struct ContextDistillRequest {
     pub project: Option<String>,
 }
 
+/// `POST /v1/context/compress` 请求体。
+///
+/// 与 `distill` / `absorb` 的分工：
+/// - `distill`：从原文提炼记忆条目（不写库）；
+/// - `absorb` ：沉淀本轮结论（写库）；
+/// - `compress`：把长会话历史压成「摘要 checkpoint + 最近消息」，**不写库、零 LLM**，
+///   返回可直接回灌模型的消息列表，供任意宿主在发送前自行调用——不依赖宿主是否
+///   提供压缩钩子（Trae 等无 PreCompact 事件亦可用）。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContextCompressRequest {
+    /// 会话消息列表（OpenAI 风格 role/content，兼容多段数组与 reasoning 字段）。
+    /// 用 `Option` 以便 `"messages": null` 也落入统一的 400 `invalid_input` 校验。
+    #[serde(default)]
+    pub messages: Option<Vec<crate::context_compress::CompressMessage>>,
+    /// 压缩后文本总字符预算（缺省 48000）
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    /// 保留最近 N 条原始消息（缺省 6；最近 1 条始终保留）
+    #[serde(default)]
+    pub keep_recent: Option<usize>,
+    /// 是否原文保留 system/developer 消息（缺省 true）
+    #[serde(default)]
+    pub keep_system: Option<bool>,
+    /// 摘要文本字符上限（缺省 8000）
+    #[serde(default)]
+    pub max_summary_chars: Option<usize>,
+    /// 保留区单条消息字符上限（缺省 12000）
+    #[serde(default)]
+    pub max_recent_message_chars: Option<usize>,
+    /// 从旧消息提炼的事实条数上限（缺省 24）
+    #[serde(default)]
+    pub max_facts: Option<usize>,
+}
+
+impl ContextCompressRequest {
+    /// 把请求里的可选字段覆写到默认配置上（越界值由 `CompressConfig::normalized` 夹取）。
+    pub fn config(&self) -> crate::context_compress::CompressConfig {
+        let mut config = crate::context_compress::CompressConfig::default();
+        if let Some(value) = self.max_chars {
+            config.max_chars = value;
+        }
+        if let Some(value) = self.keep_recent {
+            config.keep_recent = value;
+        }
+        if let Some(value) = self.keep_system {
+            config.keep_system = value;
+        }
+        if let Some(value) = self.max_summary_chars {
+            config.max_summary_chars = value;
+        }
+        if let Some(value) = self.max_recent_message_chars {
+            config.max_recent_message_chars = value;
+        }
+        if let Some(value) = self.max_facts {
+            config.max_facts = value;
+        }
+        config
+    }
+}
+
 /// `POST /v1/context/migrate` 请求体。
 ///
 /// `items` 直接复用 `/v1/context/distill` 的响应数组，便于 Hook 管道直传。
@@ -2705,6 +2765,14 @@ pub const V1_MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// [`V1_MAX_REQUEST_BODY_BYTES`]（2 MiB）约束——不放宽全局上限，
 /// 避免一个超大 JSON 拖垮所有 handler。
 pub const ASSET_MAX_BODY_BYTES: usize = 14 * 1024 * 1024;
+
+/// 会话上下文压缩端点（`/v1/context/compress`）的请求体上限。
+///
+/// 长会话（消息多 + 工具输出长 + 多段 content 中图片 base64 透传）很容易超过全局
+/// 2 MiB 上限。与 CLI `read_stdin` 的 32 MiB 上限对齐，**只作用于该子路由**；
+/// 其余 `/v1` 端点仍受 [`V1_MAX_REQUEST_BODY_BYTES`]（2 MiB）约束。
+/// 超过 32 MiB 时由 handler 统一映射为 413 `payload_too_large` JSON。
+pub const CONTEXT_COMPRESS_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// `POST /v1/assets` 请求体
 #[derive(Debug, Deserialize)]
@@ -3379,8 +3447,111 @@ pub fn build_v1_router_with_trust(
             .layer(DefaultBodyLimit::max(ASSET_MAX_BODY_BYTES))
     };
 
+    // 2026-12-16：上下文压缩请求体可能远超全局 2 MiB（长会话/图片 base64），
+    // 与资产上传相同：单独子路由放宽上限，内层覆盖全局 DefaultBodyLimit。
+    // 使用 Result<Json<...>, JsonRejection> 把提取器拒绝统一成 JSON 错误体
+    // （语法/数据错 400、超限 413、非 JSON Content-Type 415）。
+    let context_compress_router = Router::new()
+        .route(
+            "/context/compress",
+            post(
+                move |payload: Result<Json<ContextCompressRequest>, JsonRejection>| {
+                    async move {
+                        let req = match payload {
+                            Ok(Json(req)) => req,
+                            Err(rejection) => {
+                                // 保留提取器原始状态语义：语法/数据错统一 400、超 32 MiB 413、
+                                // 缺 JSON Content-Type 415；仅把响应体统一成 JSON 错误码。
+                                let status = match rejection.status() {
+                                    StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+                                    StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                                        StatusCode::UNSUPPORTED_MEDIA_TYPE
+                                    }
+                                    _ => StatusCode::BAD_REQUEST,
+                                };
+                                let error = match status {
+                                    StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+                                    StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+                                    _ => "invalid_input",
+                                };
+                                return Err((
+                                    status,
+                                    Json(serde_json::json!({
+                                        "error": error,
+                                        "message": format!("请求体不合法: {rejection}")
+                                    })),
+                                ));
+                            }
+                        };
+                        let config = req.config();
+                        let messages = req.messages.unwrap_or_default();
+                        if messages.is_empty() {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_input",
+                                    "message": "messages 不能为空"
+                                })),
+                            ));
+                        }
+                        if messages.len() > crate::context_compress::MAX_INPUT_MESSAGES {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "too_many_messages",
+                                    "message": format!(
+                                        "单次最多压缩 {} 条消息，实际 {} 条；请先分段",
+                                        crate::context_compress::MAX_INPUT_MESSAGES,
+                                        messages.len()
+                                    )
+                                })),
+                            ));
+                        }
+                        if messages
+                            .iter()
+                            .any(|message| message.role.trim().is_empty())
+                        {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "error": "invalid_input",
+                                    "message": "每条消息必须带非空 role"
+                                })),
+                            ));
+                        }
+                        // 纯 CPU（规则提炼 + 文本统计），放阻塞线程池，避免占死 HTTP worker。
+                        let result = tokio::task::spawn_blocking(move || {
+                            crate::context_compress::compress_messages(&messages, &config)
+                        })
+                        .await
+                        .map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({
+                                    "error": "compress_failed",
+                                    "message": format!("压缩任务异常终止: {}", e)
+                                })),
+                            )
+                        })?;
+                        let payload = serde_json::to_value(result).map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({
+                                    "error": "compress_failed",
+                                    "message": format!("序列化压缩结果失败: {}", e)
+                                })),
+                            )
+                        })?;
+                        Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(payload))
+                    }
+                },
+            ),
+        )
+        .layer(DefaultBodyLimit::max(CONTEXT_COMPRESS_MAX_BODY_BYTES));
+
     Router::new()
         .merge(asset_router)
+        .merge(context_compress_router)
         // POST /v1/encode — 将文本编码为洛书 9 维向量
         .route("/encode", post({
             let encoder = encode_encoder.clone();
@@ -8677,6 +8848,8 @@ pub fn build_v1_router_with_trust(
                 }
             }
         }))
+        // NOTE: POST /v1/context/compress 已拆为独立子路由 context_compress_router
+        // （需要 32 MiB 请求体上限与统一的 JsonRejection JSON 错误体，保留 413/415）。
         // POST /v1/context/migrate — 批量写入（**幂等**：同内容走相似合并）
         .route("/context/migrate", post({
             let store = context_store.clone();

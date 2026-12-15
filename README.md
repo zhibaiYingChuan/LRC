@@ -93,6 +93,7 @@ lrc search "MemoryStore"
 | `lrc correct <id> <新内容>` | 修正一条记忆（保留历史版本） |
 | `lrc associations <id>` | 查看一条记忆的关联 |
 | `lrc distill [文本\|--transcript 文件]` | 从对话提炼候选记忆（不写库） |
+| `lrc compress <messages.json\|->` | 长会话上下文压缩（返回可回灌模型的消息，不写库） |
 | `lrc absorb [文本\|-]` | 任务结束自动沉淀：过滤噪声、去重、写库 |
 | `lrc migrate < - \| --file 文件>` | 把提炼结果批量写入（幂等） |
 | `lrc backup [--mode full\|core]` | 为当前实例创建记忆快照（默认 full） |
@@ -146,12 +147,13 @@ http://127.0.0.1:3099/mcp
 > 两种方式的前提是 sidecar 已在运行（`lrc daemon start`，或桌面端已启动）。
 > `mcp-remote` 是社区维护的桥接器，首次运行会自动下载，需要 Node.js 18+。
 
-配置完成后，可使用以下 16 个工具：
+配置完成后，可使用以下工具（完整清单与数量以运行中的 `tools/list` 为准）：
 
 | 工具 | 用途 |
 |---|---|
 | `remember` / `batch_remember` | 写入单条 / 批量记忆 |
 | `absorb` | 任务结束自动沉淀（宿主钩子直接调用，自动过滤与去重） |
+| `compress_context` | 长会话上下文压缩（返回可回灌消息与事实，不写库） |
 | `recall` / `recall_enhanced` | 检索记忆（标准 / 增强） |
 | `list_memories` | 分页列出与过滤 |
 | `update_memory` / `correct_memory` | 更新 / 修正 |
@@ -161,8 +163,9 @@ http://127.0.0.1:3099/mcp
 | `memory_stats` / `system_health` | 记忆统计 / 系统健康 |
 | `archive` | 归档过期记忆 |
 
-多租户部署（设置了 `LRC_API_TOKEN`）时，所有工具都需要同时提供 `user_id`；
-提供 `session_id` 时也必须提供 `user_id`。本地可信域（未设置 token）无需这些参数。
+多租户部署（设置了 `LRC_API_TOKEN`）时，读写记忆的工具按 `src/server.rs` 的 `enforce_mcp_scope` 约束，通常需要同时提供 `user_id`；提供 `session_id` 时也必须提供 `user_id`。
+纯计算工具（`compress_context`）、代码索引工具（`search_code` / `codebase_stats`）与系统统计工具（`memory_stats` / `system_health`）无需这些参数；
+`archive` 是全库运维操作，多租户域禁用。本地可信域（未设置 token）无需这些参数。
 
 ---
 
@@ -207,6 +210,11 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 
 与 `distill` / `migrate` 的分工：`distill` 只提炼、不写库；`absorb` 提炼 + 过滤 + 写库一步到位；
 `migrate` 用于把已有提炼结果批量幂等导入。
+
+**上下文压缩**：`compress_context`（MCP）/ `POST /v1/context/compress` / `lrc compress`
+把长会话压成「system 原文 + 摘要 checkpoint + 最近消息」的可回灌消息，并返回可交给 `absorb` 的 `facts`；
+纯计算不写库，LRC 不拦截、不替换宿主自己的压缩，只在调用方需要时显式调用。
+请求体上限：`/v1` 默认 2 MiB，仅资产上传（14 MiB）、`/v1/context/compress` 与 `/mcp`（32 MiB，对齐 CLI stdin 上限）放宽。
 
 ### 检索
 

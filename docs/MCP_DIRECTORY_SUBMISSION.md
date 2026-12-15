@@ -57,7 +57,7 @@ Because memories carry an event_id, items that happened together stay linked eve
 when their text is unrelated. That is what similarity search alone cannot produce.
 
 Everything lives in a local data directory. No API key, no account, no telemetry.
-The MCP server listens on http://127.0.0.1:3099/mcp and exposes 16 tools.
+The MCP server listens on http://127.0.0.1:3099/mcp and exposes 17 tools.
 ```
 
 **Category**

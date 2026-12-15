@@ -321,6 +321,8 @@ pub mod engine;
 // 纯规则、零外部依赖、不写库：输入对话文本，输出待写入的结构化记忆。
 // 与 `memory_write::parse_forget_intent` 同属"规则式意图解析"范式。
 pub mod context_absorb;
+// 宿主无关的会话上下文压缩：输入消息列表，输出摘要 + 最近消息（纯规则、零 LLM）。
+pub mod context_compress;
 pub mod context_distill;
 // 宿主钩子载荷解析（Trae / Codex / Cursor / Claude Code）：字段名兼容的唯一真源。
 pub mod host_payload;

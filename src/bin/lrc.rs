@@ -30,6 +30,7 @@
 //! | 4 | 超时 |
 //! | 5 | 无结果（服务正常，只是没命中） |
 
+use code_memory::context_compress::MAX_INPUT_MESSAGES;
 use code_memory::host_payload::{parse_host_payload, resolve_turn_text};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -67,6 +68,7 @@ const KNOWN_FLAGS: &[&str] = &[
     "include-synthesis",
     "auto-summary",
     "legacy-synthesis",
+    "no-keep-system",
 ];
 
 /// 需要取值的选项。
@@ -97,6 +99,11 @@ const KNOWN_VALUES: &[&str] = &[
     "threshold",
     "max-scan",
     "older-than-days",
+    "max-chars",
+    "keep-recent",
+    "max-summary-chars",
+    "max-recent-message-chars",
+    "max-facts",
 ];
 
 /// CLI 统一错误。携带退出码语义，便于 main 直接映射。
@@ -170,6 +177,7 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         "correct" => cmd_correct(rest),
         "associations" => cmd_associations(rest),
         "distill" => cmd_distill(rest),
+        "compress" => cmd_compress(rest),
         "absorb" => cmd_absorb(rest),
         "migrate" => cmd_migrate(rest),
         "backup" => cmd_backup(rest),
@@ -209,6 +217,8 @@ fn print_usage() {
   lrc correct <memory_id> <内容|->   修正一条记忆（保留版本历史）
   lrc associations <memory_id>       查看一条记忆的结构化关联
   lrc distill [文本|--transcript P]  从对话提炼候选记忆（不写库）
+  lrc compress <messages.json|-> [选项]
+                                     会话上下文压缩（返回可回灌模型的消息，不写库）
   lrc absorb [文本|-] [选项]         任务结束自动沉淀（过滤/去重/写库）
   lrc migrate < - | --file P >       把提炼结果批量写入（幂等，自动分批）
   lrc backup [--mode full|core]     为当前实例创建记忆快照（默认 full）
@@ -254,6 +264,15 @@ absorb 选项:
   --max-items <N>     单次最多处理条数，默认 10
   --dry-run           只返回判定结果，不写库
   输入为宿主钩子 JSON 时，自动提取 last_assistant_message / session_id
+
+compress 选项:
+  --max-chars <N>                压缩后文本负载字符预算，默认 48000
+  --keep-recent <N>              保留最近 N 条消息原文，默认 6
+  --max-summary-chars <N>        摘要字符上限，默认 8000
+  --max-recent-message-chars <N> 单条保留消息字符上限，默认 12000
+  --max-facts <N>                从旧消息提炼事实条数上限，默认 24
+  --no-keep-system               不原文保留 system/developer 消息（keep_system=false）
+  --file <P>                     输入 JSON 文件（也可用位置参数；`-` 读 stdin）
 
 forget / correct 选项:
   --user-id <U>       用户级隔离（多租户域必填）
@@ -2000,6 +2019,198 @@ fn cmd_distill(args: &[String]) -> Result<u8, CliError> {
     })
 }
 
+/// `lrc compress` —— 会话上下文压缩（宿主无关，纯计算不写库）。
+///
+/// 输入是 OpenAI 风格消息数组（裸数组或 `{"messages":[...]}`），
+/// 输出压缩后的可回灌消息、摘要、可交给 `absorb` 的 facts 与统计。
+/// 与 `distill` / `absorb` 的分工：`distill` 提炼记忆条目、`absorb` 沉淀结论、
+/// `compress` 只做长会话压缩，不拦截也不替换宿主自己的压缩。
+fn cmd_compress(args: &[String]) -> Result<u8, CliError> {
+    let parsed = parse_args(args)?;
+    if parsed.flag("help") {
+        print_usage();
+        return Ok(EXIT_OK);
+    }
+    if parsed.positional.len() > 1 {
+        return Err(CliError::Arg(
+            "compress 只接受一个输入（消息 JSON 文件路径或 `-` 读 stdin）".to_string(),
+        ));
+    }
+    if parsed.value("file").is_some() && !parsed.positional.is_empty() {
+        return Err(CliError::Arg("--file 与位置参数不能同时使用".to_string()));
+    }
+
+    let raw = match parsed.positional.first() {
+        Some(path) if path == "-" => read_stdin()?,
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|error| CliError::Arg(format!("读取 {path} 失败: {error}")))?,
+        None => match parsed.value("file") {
+            Some(path) => std::fs::read_to_string(path)
+                .map_err(|error| CliError::Arg(format!("读取 {path} 失败: {error}")))?,
+            None => {
+                return Err(CliError::Arg(
+                    "compress 需要输入：`lrc compress messages.json` 或 `cat messages.json | lrc compress -`"
+                        .to_string(),
+                ));
+            }
+        },
+    };
+
+    let messages = parse_compress_input(&raw)?;
+    let body = build_compress_body(&parsed, messages)?;
+
+    let mut client = build_client(&parsed, Duration::from_secs(30))?;
+    ensure_daemon(&mut client, allow_spawn(&parsed))?;
+
+    let started = Instant::now();
+    let response = client.send("POST", "/v1/context/compress", Some(&body))?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    if parsed.flag("json") {
+        let mut out = serde_json::Map::new();
+        out.insert("schema_version".to_string(), json!(SCHEMA_VERSION));
+        out.insert("ok".to_string(), json!(true));
+        if let Value::Object(map) = response {
+            for (key, value) in map {
+                out.insert(key, value);
+            }
+        }
+        out.insert("elapsed_ms".to_string(), json!(elapsed_ms));
+        print_json(&Value::Object(out))?;
+        return Ok(EXIT_OK);
+    }
+
+    let stats = response.get("stats").cloned().unwrap_or(Value::Null);
+    let count = |key: &str| stats.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let saved_ratio = stats
+        .get("saved_ratio")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        * 100.0;
+    let truncated = stats
+        .get("budget_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    println!(
+        "压缩 {} → {} 条消息，文本负载 {} → {} 字符（节省 {:.1}%）{}，用时 {elapsed_ms}ms",
+        count("original_messages"),
+        count("compressed_messages"),
+        count("original_chars"),
+        count("compressed_chars"),
+        saved_ratio,
+        if truncated {
+            " [已做预算裁剪]"
+        } else {
+            ""
+        }
+    );
+
+    let summary = response
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !summary.is_empty() {
+        println!("摘要:\n{}", truncate(summary, 1200));
+    }
+    let facts: Vec<Value> = response
+        .get("facts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !facts.is_empty() {
+        println!("事实（{} 条）:", facts.len());
+        for fact in &facts {
+            let kind = fact.get("kind").and_then(Value::as_str).unwrap_or("?");
+            let content = fact.get("content").and_then(Value::as_str).unwrap_or("");
+            println!("- [{kind}] {}", truncate(content, 200));
+        }
+    }
+
+    Ok(EXIT_OK)
+}
+
+/// 把 `compress` 的 CLI 选项组装成 `POST /v1/context/compress` 请求体。
+///
+/// 单独成函数便于单测字段映射，避免 CLI 与 REST 字段名漂移。
+fn build_compress_body(parsed: &Parsed, messages: Vec<Value>) -> Result<Value, CliError> {
+    let mut body = json!({ "messages": messages });
+    if parsed.flag("no-keep-system") {
+        body["keep_system"] = json!(false);
+    }
+    for (flag, field) in [
+        ("max-chars", "max_chars"),
+        ("keep-recent", "keep_recent"),
+        ("max-summary-chars", "max_summary_chars"),
+        ("max-recent-message-chars", "max_recent_message_chars"),
+        ("max-facts", "max_facts"),
+    ] {
+        if let Some(raw_value) = parsed.value(flag) {
+            let value: usize = raw_value.parse().map_err(|_| {
+                CliError::Arg(format!("选项 --{flag} 需要非负整数，收到 `{raw_value}`"))
+            })?;
+            body[field] = json!(value);
+        }
+    }
+    Ok(body)
+}
+
+/// 解析 `lrc compress` 的输入：支持裸消息数组与 `{"messages":[...]}`。
+///
+/// 本地先按 REST 同口径校验（非空、≤5000 条、每条为对象且带非空 role），
+/// 让明显非法输入以退出码 2（参数错误）呈现，而不是发到服务端才失败。
+fn parse_compress_input(raw: &str) -> Result<Vec<Value>, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Arg(
+            "输入为空，需要消息 JSON 数组或 {\"messages\": [...]}".to_string(),
+        ));
+    }
+    let payload: Value = serde_json::from_str(trimmed)
+        .map_err(|error| CliError::Arg(format!("输入不是合法 JSON: {error}")))?;
+    let messages = match &payload {
+        Value::Array(array) => array.clone(),
+        Value::Object(map) => match map.get("messages") {
+            Some(Value::Array(array)) => array.clone(),
+            _ => {
+                return Err(CliError::Arg(
+                    "输入对象必须包含 messages 数组；也可直接传消息数组".to_string(),
+                ));
+            }
+        },
+        _ => {
+            return Err(CliError::Arg(
+                "输入应为消息数组，或含 messages 数组的对象".to_string(),
+            ));
+        }
+    };
+    if messages.is_empty() {
+        return Err(CliError::Arg("messages 不能为空".to_string()));
+    }
+    if messages.len() > MAX_INPUT_MESSAGES {
+        return Err(CliError::Arg(format!(
+            "单次最多压缩 {} 条消息，收到 {} 条；请先分段",
+            MAX_INPUT_MESSAGES,
+            messages.len()
+        )));
+    }
+    for (index, message) in messages.iter().enumerate() {
+        let Some(object) = message.as_object() else {
+            return Err(CliError::Arg(format!(
+                "messages[{index}] 必须是对象（至少包含非空 role）"
+            )));
+        };
+        match object.get("role").and_then(Value::as_str) {
+            Some(role) if !role.trim().is_empty() => {}
+            _ => {
+                return Err(CliError::Arg(format!(
+                    "messages[{index}].role 必须是非空字符串"
+                )));
+            }
+        }
+    }
+    Ok(messages)
+}
+
 /// `lrc absorb` —— 任务结束自动沉淀（通用宿主入口）。
 ///
 /// 宿主载荷的字段兼容（Trae snake_case / Codex kebab-case / Cursor）收敛在
@@ -3547,5 +3758,127 @@ mod parse_args_tests {
         assert!(parsed.flag("legacy-synthesis"));
         assert!(parsed.flag("dry-run"));
         assert_eq!(parsed.value("limit"), Some("10"));
+    }
+
+    /// compress 输入兼容裸数组与 `{messages:[...]}` 两种形状。
+    #[test]
+    fn compress_input_accepts_array_and_wrapped_object() {
+        let array = match parse_compress_input(r#"[{"role":"user","content":"hi"}]"#) {
+            Ok(messages) => messages,
+            Err(_) => panic!("裸数组应可解析"),
+        };
+        assert_eq!(array.len(), 1);
+        let wrapped =
+            match parse_compress_input(r#"{"messages":[{"role":"user","content":"hi"}],"x":1}"#) {
+                Ok(messages) => messages,
+                Err(_) => panic!("含 messages 的对象应可解析"),
+            };
+        assert_eq!(wrapped.len(), 1);
+    }
+
+    /// compress 输入拒绝空数组、缺 messages 与非 JSON。
+    #[test]
+    fn compress_input_rejects_invalid_shapes() {
+        assert!(matches!(parse_compress_input("[]"), Err(CliError::Arg(_))));
+        assert!(matches!(
+            parse_compress_input(r#"{"messages":"nope"}"#),
+            Err(CliError::Arg(_))
+        ));
+        assert!(matches!(
+            parse_compress_input("not json"),
+            Err(CliError::Arg(_))
+        ));
+        assert!(matches!(
+            parse_compress_input("{\"messages\":[]}"),
+            Err(CliError::Arg(_))
+        ));
+        assert!(matches!(
+            parse_compress_input(r#"[1]"#),
+            Err(CliError::Arg(_))
+        ));
+        assert!(matches!(
+            parse_compress_input(r#"[{"role":""}]"#),
+            Err(CliError::Arg(_))
+        ));
+        assert!(matches!(
+            parse_compress_input(r#"[{"role":123,"content":"x"}]"#),
+            Err(CliError::Arg(_))
+        ));
+        // 超过 5000 条由本地直接拒绝（与 REST 同口径）
+        let mut many = String::from("[");
+        for index in 0..=5000 {
+            if index > 0 {
+                many.push(',');
+            }
+            many.push_str(r#"{"role":"user","content":"x"}"#);
+        }
+        many.push(']');
+        assert!(matches!(parse_compress_input(&many), Err(CliError::Arg(_))));
+    }
+
+    /// compress 的数值选项都能落位（含内联写法）。
+    #[test]
+    fn compress_options_are_parsed() {
+        let parsed = match parse_args(&argv(&[
+            "compress",
+            "-",
+            "--max-chars",
+            "24000",
+            "--keep-recent=4",
+            "--max-facts",
+            "8",
+            "--no-keep-system",
+        ])) {
+            Ok(parsed) => parsed,
+            Err(_) => panic!("合法参数应解析成功"),
+        };
+        assert_eq!(parsed.value("max-chars"), Some("24000"));
+        assert_eq!(parsed.value("keep-recent"), Some("4"));
+        assert_eq!(parsed.value("max-facts"), Some("8"));
+        assert!(parsed.flag("no-keep-system"));
+    }
+
+    /// compress 选项必须逐字段映射到 REST 请求体，非法整数报参数错误。
+    #[test]
+    fn compress_body_maps_options_and_rejects_bad_integer() {
+        let parsed = match parse_args(&argv(&[
+            "compress",
+            "-",
+            "--max-chars",
+            "24000",
+            "--keep-recent",
+            "4",
+            "--max-summary-chars",
+            "3000",
+            "--max-recent-message-chars",
+            "5000",
+            "--max-facts",
+            "8",
+            "--no-keep-system",
+        ])) {
+            Ok(parsed) => parsed,
+            Err(_) => panic!("合法参数应解析成功"),
+        };
+        let body =
+            match build_compress_body(&parsed, vec![json!({"role": "user", "content": "hi"})]) {
+                Ok(body) => body,
+                Err(_) => panic!("请求体应组装成功"),
+            };
+        assert_eq!(body["messages"].as_array().map(|a| a.len()), Some(1));
+        assert_eq!(body["max_chars"], 24000);
+        assert_eq!(body["keep_recent"], 4);
+        assert_eq!(body["max_summary_chars"], 3000);
+        assert_eq!(body["max_recent_message_chars"], 5000);
+        assert_eq!(body["max_facts"], 8);
+        assert_eq!(body["keep_system"], json!(false));
+
+        let bad = match parse_args(&argv(&["compress", "-", "--max-chars", "abc"])) {
+            Ok(parsed) => parsed,
+            Err(_) => panic!("参数解析本身应成功（整数校验在组装请求体时）"),
+        };
+        assert!(matches!(
+            build_compress_body(&bad, vec![json!({"role": "user", "content": "hi"})]),
+            Err(CliError::Arg(_))
+        ));
     }
 }
