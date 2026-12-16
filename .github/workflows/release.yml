@@ -1556,6 +1556,7 @@ jobs:
   #
   # 前置条件（仓库 Secrets，任一缺失则跳过并给出 warning）：
   #   MIRROR_HOST / MIRROR_USER / MIRROR_PATH / MIRROR_SSH_KEY
+  #   可选 MIRROR_PORT（默认 2222，镜像主机 SSH 端口）
   #   可选 MIRROR_KNOWN_HOSTS（固定主机公钥，比 ssh-keyscan 更抗中间人）
   #   可选 MIRROR_PUBLIC_BASE（默认 https://sfang.cc/xd/downloads）
   # ════════════════════════════════════════════════════════════
@@ -1702,6 +1703,7 @@ jobs:
         if: steps.cfg.outputs.enabled == 'true'
         env:
           MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
+          MIRROR_PORT: ${{ secrets.MIRROR_PORT }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
           MIRROR_KNOWN_HOSTS: ${{ secrets.MIRROR_KNOWN_HOSTS }}
         run: |
@@ -1718,6 +1720,21 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$MIRROR_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          MIRROR_PORT="${MIRROR_PORT:-2222}"
+          if [ "$MIRROR_PORT" != "22" ]; then
+            # OpenSSH 在非 22 端口按 "[host]:port" 查 known_hosts：
+            # 从既有固定公钥条目派生对应端口条目（不联网 ssh-keyscan，不改变信任根）。
+            cp ~/.ssh/known_hosts ~/.ssh/known_hosts.base
+            awk -v host="$MIRROR_HOST" -v port="$MIRROR_PORT" '
+              NF >= 3 && substr($1, 1, 1) != "#" {
+                key = $2
+                for (i = 3; i <= NF; i++) key = key " " $i
+                if ($1 == host || $1 == "[" host "]:22" || $1 == "[" host "]:" port) {
+                  print "[" host "]:" port " " key
+                }
+              }
+            ' ~/.ssh/known_hosts.base > ~/.ssh/known_hosts
+          fi
           chmod 600 ~/.ssh/known_hosts
         shell: bash
 
@@ -1725,12 +1742,14 @@ jobs:
         if: steps.cfg.outputs.enabled == 'true'
         env:
           MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
+          MIRROR_PORT: ${{ secrets.MIRROR_PORT }}
           MIRROR_USER: ${{ secrets.MIRROR_USER }}
           MIRROR_PATH: ${{ secrets.MIRROR_PATH }}
         run: |
           set -euo pipefail
+          MIRROR_PORT="${MIRROR_PORT:-2222}"
           # 服务器为 Windows OpenSSH，远端路径形如 C:/... （正斜杠，scp 可直接接受）
-          scp -i ~/.ssh/id_mirror \
+          scp -P "$MIRROR_PORT" -i ~/.ssh/id_mirror \
               -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
               mirror/lrc-sidecar-* mirror/lrc-desktop-* mirror/lrc-latest.json mirror/lrc-updater.json "$MIRROR_USER@$MIRROR_HOST:$MIRROR_PATH"
         shell: bash
@@ -1823,9 +1842,11 @@ jobs:
         if: steps.cfg.outputs.enabled == 'true'
         env:
           MIRROR_HOST: ${{ secrets.MIRROR_HOST }}
+          MIRROR_PORT: ${{ secrets.MIRROR_PORT }}
           MIRROR_USER: ${{ secrets.MIRROR_USER }}
           MIRROR_PATH: ${{ secrets.MIRROR_PATH }}
         run: |
+          MIRROR_PORT="${MIRROR_PORT:-2222}"
           KEEP="${{ inputs.version || github.ref_name }}"
           # v0.11.2 修复：`ssh ... <<POWERSHELL || { ... }` 中 heredoc 正文会吞掉
           # `{` 的收尾，bash 直接报 "unexpected end of file from `{'".
@@ -1854,7 +1875,7 @@ jobs:
           )
           ENCODED=$(printf '%s' "$SCRIPT" | iconv -f UTF-8 -t UTF-16LE | base64 -w 0)
           set +e
-          ssh -i ~/.ssh/id_mirror \
+          ssh -p "$MIRROR_PORT" -i ~/.ssh/id_mirror \
               -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
               "$MIRROR_USER@$MIRROR_HOST" "powershell -NoProfile -NonInteractive -EncodedCommand $ENCODED"
           RC=$?
