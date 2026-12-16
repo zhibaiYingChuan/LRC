@@ -76,8 +76,7 @@ jobs:
     runs-on: ubuntu-latest
     # v0.9.7 审查修复（P2-5）：此前本 Job 标注 continue-on-error: true，
     #   门禁状态恒为 success —— GPL/AGPL/LGPL 传染性许可证即使检出也永不阻断，
-    #   属"声明式门禁、实际零约束"，与三层开源架构（Layer 1 Apache 2.0）的
-    #   合规承诺冲突。现改为真实阻断，并补齐超时保护（P2-1）。
+    #   属"声明式门禁、实际零约束"，与全仓 Apache-2.0 开源合规承诺冲突。现改为真实阻断，并补齐超时保护（P2-1）。
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -117,7 +116,7 @@ jobs:
           cargo license --avoid-dev --avoid-build-scripts 2>&1 | tee licenses.txt
           # 检查是否有传染性许可证（GPL, AGPL, LGPL）
           if grep -iE 'GPL|AGPL|LGPL' licenses.txt; then
-            echo "::error::检测到传染性许可证依赖，违反 Layer 1 Apache 2.0 许可边界"
+            echo "::error::检测到传染性许可证依赖，违反仓库 Apache-2.0 许可边界"
             echo "处理方式：替换该依赖；若确认属合法使用（如仅构建期工具），"
             echo "须在本步骤添加带理由的行级豁免注释后重新提交。"
             exit 1

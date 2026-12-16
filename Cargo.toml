@@ -18,7 +18,7 @@ default-run = "code-memory-server"
 rust-version = "1.80"
 authors = ["Open Source Contributors"]
 description = "Loong Recall (LRC) — 本地持久化、可召回、可删除、可审计的 AI 记忆库，提供语义代码搜索与跨会话记忆"
-license = "Apache-2.0 OR LicenseRef-DaoTi-Research"
+license = "Apache-2.0"
 repository = "https://github.com/zhibaiYingChuan/LRC"
 
 [features]

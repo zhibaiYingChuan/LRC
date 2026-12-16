@@ -1,6 +1,6 @@
 // ============================================================
-// 许可证: DaoTi Research License v1.0
-// 本文件包含模型底层架构衍生的核心算法，受研究许可证保护。
+// 许可证: Apache License 2.0（见仓库根目录 LICENSE）
+// 本文件按 Apache-2.0 开源许可授权，可自由使用、修改与分发。
 // ============================================================
 //
 // 合成引擎 (SynthesisEngine)
@@ -927,7 +927,7 @@ impl SynthesisEngine {
     /// `plan_luoshu` 的**可取消**版本（v0.9.7 新增，见 `cluster_from_all_cancellable` 的说明）。
     ///
     /// 取消检查点设于**每个八卦分组**的开头：`recursive_compose` 单组耗时通常为毫秒级，
-    /// 组内不设检查点可避免侵入受保护的核心算法；组间检查已足以把
+    /// 组内不设检查点可避免侵入核心算法内部循环；组间检查已足以把
     /// "超时后跑完所有分组"降为"最多多跑一个分组"。
     ///
     /// 分组在原始八卦分组基础上做一次**跨卦相似合并**：把「成员不足 `min_cluster`」
@@ -998,7 +998,7 @@ impl SynthesisEngine {
 
         for (bagua_idx, group) in &groups {
             // v0.9.7 协作式取消：每个八卦分组开头检查一次（组内 recursive_compose
-            // 为受保护核心算法，不侵入其内部循环）
+            // 在内部循环期间不检查取消，因此在外层按分组检查）
             if is_cancelled(cancel) {
                 return (SynthesisPlan::default(), true);
             }

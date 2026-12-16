@@ -3,6 +3,7 @@ name = "lrc-desktop"
 version = "0.11.9"
 description = "LRC Desktop — 本地优先的 AI 代码记忆桌面应用"
 authors = ["LRC Team"]
+license = "Apache-2.0"
 edition = "2021"
 # v0.7.1 P2-5：声明最低支持 Rust 版本（MSRV）
 # v0.8.8：统一 MSRV 到 1.80（与主项目一致，LazyLock 需要 1.80+，Tauri 2.x 要求 1.77.2+）

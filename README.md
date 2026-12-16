@@ -2,8 +2,7 @@
 
 **一个装在自己电脑上的「记忆库 + 代码搜索」，让你的 AI 工具真的记住你。**
 
-[![License: 外壳与前端](https://img.shields.io/badge/%E5%A4%96%E5%A3%B3%E4%B8%8E%E5%89%8D%E7%AB%AF-Apache%202.0-blue.svg)](LICENSE_CODE)
-[![License: 核心引擎](https://img.shields.io/badge/%E6%A0%B8%E5%BF%83%E5%BC%95%E6%93%8E-%E4%B8%93%E6%9C%89%E8%AE%B8%E5%8F%AF-red.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 LRC 把你说过的话、做过的决定、写过的代码存成本地记忆。下次你（或你的 AI）问起时，
 它能把相关的那几条翻出来，并告诉你「为什么是这几条」。
@@ -386,9 +385,7 @@ README 与用户指南优先写用法和结论；易漂移的路径、枚举、�
 
 ## 许可证
 
-本项目采用分层许可，不能整体称为单一的「开源许可证」：
+本项目整体采用 **Apache License 2.0** 开源许可，包括核心检索引擎（[`core/lrc-algo/`](core/lrc-algo/README.md)）在内的全部源码均按 [LICENSE](LICENSE) 授权，可自由使用、修改与分发（须保留版权与许可声明）。
 
-- **外壳、前端、存储及公开层代码**：[Apache 2.0](LICENSE_CODE)。
-- **核心检索/编码引擎**：[DaoTi Research License](LICENSE)。源码随本仓库公开于
-  [`core/lrc-algo/`](core/lrc-algo/README.md)，便于审阅与安全审计；源码可见不改变许可限制，
-  商业使用、再分发与衍生作品边界仍以 LICENSE 原文为准。
+- 版权与 NOTICE 信息见 [NOTICE](NOTICE)；
+- “Loong Recall / 龙忆 / LRC”名称、Logo 等品牌标识不随代码许可授权，详见 [TRADEMARK.md](TRADEMARK.md)。

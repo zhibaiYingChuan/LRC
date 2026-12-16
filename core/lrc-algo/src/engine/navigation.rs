@@ -9,7 +9,7 @@
 //
 // 生产者契约：导航信号由 daoti/ 研究资产（DaotiInferenceEngineV23）在
 //   查询时推演产生，经 recall/enrich 的 navigation 参数注入产品侧。
-//   产品侧不计算、不内置道体引擎（DaoTi Research License），只消费信号。
+//   产品侧不内置独立道体研究服务，只消费其可选信号。
 //   信号缺省 → 行为与既有版本逐字节一致。
 // ============================================================
 
@@ -63,8 +63,7 @@ pub struct NavigationSignal {
     /// 每一项代表道体认为"值得探测"的一个语义方向。
     pub palaces: Vec<String>,
     /// 生产者自带的探测词（palaces 同序，每项为该卦宫的代表词组）。
-    /// 提供时优先于产品侧 BAGUA_CATEGORIES 回退——精确词典属于研究资产
-    /// （DaoTi License），由信号生产者携带穿越接口边界。
+    /// 提供时优先于产品侧 BAGUA_CATEGORIES 回退——精确词典由信号生产者携带穿越接口边界。
     pub probes: Option<Vec<Vec<String>>>,
     /// 产出信号的推演版本（版本不识别时忽略信号，行为回退基线）
     pub source_version: Option<String>,

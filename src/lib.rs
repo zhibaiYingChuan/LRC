@@ -4,21 +4,15 @@
 //! 为 AI 助手提供跨项目、跨语言的持久化记忆能力。
 //! 支持多语言代码和通用文档的自动切分与检索。
 //!
-//! 分层开源架构（v0.9.11 / CR-52：改为**目录级**定义，与 LICENSE §2.2 口径一致）:
-//!   Layer 1 (Public)  — `src/engine/` 目录**之外**的全部源码 → Apache 2.0
-//!                        （含 chunker.rs、server.rs、bin/server.rs、v1_api.rs、
-//!                          memory_store.rs、persistence/、privacy.rs 等）
-//!   Layer 2 (Protected) — `src/engine/` 目录（及经 `pub use` 的再导出）→ 专有研究许可
-//!   Layer 3 (Binary)  — 编译产物 → 二进制分发，Rust 编译天然混淆
-//!
-//! 注：`scripts/check_algorithm_leak.py` 的 `PUBLIC_FILES`（4 个文件）是**泄露扫描面**，
-//!     是公开层的显式子集，**不等于**公开层全集。
+//! 开源许可：Apache License 2.0（见仓库根目录 `LICENSE`）。
+//! 仓库全部源码（含 `core/lrc-algo/src/engine/` 核心引擎）统一按 Apache-2.0 授权，
+//! 可自由使用、修改与分发（须保留版权与许可声明）。
 //!
 //! 架构: Chunker（多语言切分）→ Encoder（语义编码）→ Retriever（向量检索）→ Manager（编排）
 //! 可选: Server（MCP HTTP/Stdio 服务）→ IDE 直接调用
 //! 可选: CodeBERT（ml feature）→ 高精度语义编码
 
-// === Layer 1: 公开层 (Apache 2.0) ===
+// === 基础模块层 ===
 pub mod chunker;
 /// 统一错误契约（v0.9.7，GLOBAL_CODE_REVIEW_REPORT P1-6）
 pub mod errors;
@@ -134,7 +128,7 @@ pub mod test_env {
                 include_str!("memory_state_machine.rs"),
             ),
             (
-                // 2026-12-15：受保护层源码随主仓库公开，位于 core/lrc-algo
+                // 核心引擎源码位于 core/lrc-algo
                 "core/lrc-algo/src/engine/model_resolver.rs",
                 include_str!("../core/lrc-algo/src/engine/model_resolver.rs"),
             ),
@@ -263,14 +257,12 @@ pub mod atomic_file;
 /// 本模块把恢复策略收敛为一处定义，全项目统一使用。
 pub mod lock_ext;
 
-/// 记忆联想状态机（Layer 1）
+/// 记忆联想状态机
 ///
-/// v0.9.7 修复（GLOBAL_CODE_REVIEW_REPORT P0-2「依赖倒置 Layer 1 → Layer 2」）：
-///   根因：本模块原位于 `engine/memory_state_machine.rs`（Layer 2，DaoTi 研究许可），
-///         但其自身**文件头声明为 Apache 2.0 且零 crate 内部依赖**（仅 serde/std）——
-///         属**许可层错位**。由于 Layer 1 的 `persistence/` 需要其中 `MemoryState`
-///         作为持久化载体，形成 Layer 1 → Layer 2 的反向依赖。
-///   修复：上提至 Layer 1 顶层。为不破坏既有 `crate::engine::memory_state_machine::*`
+/// v0.9.7 修复（GLOBAL_CODE_REVIEW_REPORT P0-2「依赖倒置」）：
+///   根因：本模块原位于 `engine/memory_state_machine.rs`，但其自身仅依赖 serde/std，
+///         却被 `persistence/` 反向依赖（作为持久化载体）。
+///   修复：上提至顶层。为不破坏既有 `crate::engine::memory_state_machine::*`
 ///         路径（36 处引用），`engine/mod.rs` 保留 `pub use` 再导出。
 pub mod memory_state_machine;
 
@@ -287,7 +279,7 @@ pub mod benchmark;
 /// P7 主动发现通道（产品侧只消费不计算）：把状态机的漂移信号当作"触发源"，
 /// 在独立只读路径上发起一次检查，结果以可忽略的提示呈现（判据见
 /// daoti 研究资产目录下的 PREREG_ACTIVE_DISCOVERY.md）。
-/// 许可边界：只消费 daemon 的 JSON 信号，不内置引擎/词典。
+/// 边界：只消费 daemon 的 JSON 信号，不内置引擎/词典。
 /// 门控 `LRC_ACTIVE_DISCOVERY` 默认关。
 #[cfg(feature = "server")]
 pub mod discovery;
@@ -301,8 +293,8 @@ pub mod state_matcher;
 pub mod semantic_index;
 
 // v0.9.10 塔缩修复·第 2 层：历史重分类的异步任务与进度状态机（依赖 v1_api 的 SharedStore）。
-// 命名说明：模块与文件采用中性命名 `reclassify_job`，使**公开层**（本文件）
-// 不出现受保护术语，与 `engine` 同属"公开层用中性名"的既有约定。
+// 命名说明：模块与文件采用中性命名 `reclassify_job`，
+// 与 `engine` 模块保持统一的命名约定。
 #[cfg(feature = "server")]
 pub mod reclassify_job;
 
@@ -310,10 +302,8 @@ pub mod reclassify_job;
 #[cfg(feature = "server")]
 pub mod absorb_service;
 
-// === Layer 2: 受保护核心引擎（专有研究许可） ===
-// 2026-12-15 起核心引擎源码随本仓库公开（`core/lrc-algo`），通过 `#[path]` 挂载编译；
-// 源码可见不改变许可限制：本层仍适用根目录 `LICENSE` 的研究许可条款，商业使用/
-// 再分发/衍生作品边界以该文件为准。
+// === 核心引擎层（Apache License 2.0） ===
+// `core/lrc-algo/src/engine/` 源码通过 `#[path]` 挂载编译，按仓库根 LICENSE（Apache-2.0）授权。
 #[path = "../core/lrc-algo/src/engine/mod.rs"]
 pub mod engine;
 
@@ -361,7 +351,7 @@ pub use arch_config::{
     ArchConfig, EncoderArchConfig, PrivacyArchConfig, RetrievalArchConfig, SynthesisArchConfig,
 };
 
-// === 受保护核心重导出（仅导出接口类型，实现细节在 engine/ 中） ===
+// === 核心引擎重导出（仅导出接口类型，实现细节在 engine/ 中） ===
 pub use engine::encoder::{CodeEncoder, EmbeddingVector};
 pub use engine::hnsw::HnswRetriever;
 pub use engine::llm_translator::LlmApiConfig;

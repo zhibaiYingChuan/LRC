@@ -3,8 +3,7 @@
 本目录存放 **Loong Recall (L-RC / 忆)** 的核心检索引擎源码，随主仓库公开，
 便于审阅、构建与安全审计。
 
-适用许可：**DaoTi Research License v1.0**（见 `LICENSE`），**不是** OSI 开源许可。
-源码可见不等于授予商业使用、再分发或衍生作品许可，具体权利与限制以 `LICENSE` 原文为准。
+适用许可：**Apache License 2.0**（见仓库根目录 `LICENSE`）。
 
 ## 内容
 
@@ -22,5 +21,4 @@
 
 ## 许可
 
-`LICENSE` = DaoTi Research License v1.0。主仓库的公开层适用 Apache 2.0，
-本目录及 `src/engine/` 适用本协议；两者边界见根 `LICENSE` 的 §2.2。
+本目录与主仓库其余源码统一按 Apache License 2.0 授权，许可全文见仓库根目录 `LICENSE`。

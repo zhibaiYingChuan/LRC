@@ -1,7 +1,6 @@
 // ============================================================
-// 许可证: DaoTi Research License v1.0
-// 受保护核心引擎 — 包含模型底层架构衍生的编码/检索/编排算法。
-// 禁止逆向工程、禁止商业再分发、禁止用于训练竞争模型。
+// 许可证: Apache License 2.0（见仓库根目录 LICENSE）
+// 本文件按 Apache-2.0 开源许可授权，可自由使用、修改与分发。
 // ============================================================
 
 // ──────────────────────────────────────────────
@@ -42,8 +41,7 @@ pub mod exploration_log;
 // ──────────────────────────────────────────────
 // L2 核心引擎层 (Core Engine Layer)
 // ──────────────────────────────────────────────
-// 受 DaoTi Research License v1.0 保护。
-// 仅限已接受许可证的贡献者开发。
+// 本目录按 Apache License 2.0 开源授权。
 // ──────────────────────────────────────────────
 pub mod luoshu_encoder; // 洛书编码器 — 乾卦·天 (☰)
 pub mod mirror_trapezoid; // 镜像梯形 — 中宫 (五)
@@ -60,8 +58,8 @@ pub mod dao_metrics; // 道同构度 — 巽卦·风 (☴)
 pub mod dao_regulator; // 道调节器 — 震卦·雷 (☳)
 pub mod health_report; // 健康报告 — 乾卦·天 (☰)
 pub mod memory_gc; // 记忆回收 — 坎卦·水 (☵)
-                   // v0.9.7（P0-2 依赖倒置修复）：memory_state_machine 已上提至 Layer 1（`crate::memory_state_machine`），
-                   // 因其文件头声明为 Apache 2.0 且零内部依赖，不应留在 DaoTi 许可的 engine/ 下。
+                   // v0.9.7（P0-2 依赖倒置修复）：memory_state_machine 已上提至顶层（`crate::memory_state_machine`），
+                   // 因其仅依赖 serde/std 且被 persistence 依赖。
                    // 此处保留再导出，使既有 `crate::engine::memory_state_machine::*` 路径（36 处引用）继续可用。
 pub use crate::memory_state_machine;
 pub mod synthesis_engine; // 合成引擎 — 离卦·火 (☲)
@@ -147,8 +145,8 @@ pub use luoshu_encoder_ml::{HybridLuoShuEncoder, LuoShuMlEncoder};
 #[cfg(feature = "ml")]
 use crate::errors::LrcResult;
 
-/// v0.9.1 算法泄露合规：公开层（bin/server.rs）通过此工厂函数创建编码器，
-/// 避免在公开层文件中直接引用受保护的算法类型名。
+/// 编码器工厂函数：供 bin/server.rs 等模块创建编码器，
+/// 避免在其他模块中直接引用内部算法类型名。
 #[cfg(feature = "ml")]
 pub fn create_smart_encoder() -> LrcResult<(HybridLuoShuEncoder, bool)> {
     match LuoShuMlEncoder::load() {
@@ -157,7 +155,7 @@ pub fn create_smart_encoder() -> LrcResult<(HybridLuoShuEncoder, bool)> {
     }
 }
 
-/// v0.9.1 算法泄露合规：统计模式编码器工厂函数
+/// 统计模式编码器工厂函数
 #[cfg(feature = "ml")]
 pub fn create_statistical_encoder() -> HybridLuoShuEncoder {
     HybridLuoShuEncoder::new_statistical()

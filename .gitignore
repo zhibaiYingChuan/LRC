@@ -478,8 +478,8 @@ benchmarks/*_raw_*.json
 #       ⚠ 原表述为「Cargo 打包走 Cargo.toml 的 include/exclude」，**该说法是错的**：
 #         Cargo.toml 里从来没有 include / exclude / files 键（已全仓核实）。
 #       ★★另需注意一个**容易误读的点**：此处"道体研究资产不随产品发布"**只对这个目录成立**，
-#          **不等于"道体算法不随产品发布"**。`src/engine/` 下这些自认 DaoTi Research License
-#          的 Rust 模块是**同源的另一套实现，它会无条件参与编译并进入安装包**（已由二进制
+#          **不等于"道体算法不随产品发布"**。`core/lrc-algo/src/engine/` 下这些按 Apache-2.0 开源的 Rust 模块
+#          会无条件参与编译并进入安装包（已由二进制
 #          字符串级实证：`lrc-sidecar.exe` 内含"承载基础/刚性法则/陷溺困境/愉悦表达"等
 #          只存在于 `mirror_trapezoid.rs` 的宫义串，且这些串在前端资源里 0 命中）：
 #            dao_evolution.rs / dao_metrics.rs / dao_regulator.rs / mirror_trapezoid.rs /
@@ -551,7 +551,6 @@ docs/*
 !docs/USE_CASES.md
 
 scripts/*
-!scripts/check_algorithm_leak.py
 !scripts/check_repo_hygiene.py
 !scripts/enable_git_hooks.ps1
 !scripts/install.ps1

@@ -759,7 +759,7 @@ async fn try_run() -> LrcResult<()> {
     let (store, ml_loaded) = {
         let want_ml = mode == "smart" || local_ml_model_ready();
         let (encoder, loaded) = if want_ml {
-            // v0.9.1 算法泄露合规：通过 engine 层工厂函数创建编码器
+            // 通过 engine 层工厂函数创建编码器
             match code_memory::engine::create_smart_encoder() {
                 Ok((enc, true)) => {
                     log("  ✓ ML 语义编码器加载成功（Smart Match 已启用）");
@@ -2156,7 +2156,7 @@ fn handle_model_list() {
     println!("  {:<45} {:>10}  目录名", "模型 ID", "大小");
     println!("  {}", "─".repeat(75));
 
-    // 获取当前默认模型（从环境变量，常量定义在 engine 层避免公开层泄露）
+    // 获取当前默认模型（从环境变量读取，常量统一在 engine 层定义）
     let current_default = std::env::var(code_memory::engine::embedder::EMBEDDER_MODEL_ENV_VAR).ok();
 
     for (model_id, size, dir_name) in &models {
@@ -2344,7 +2344,7 @@ fn handle_model_download(model_id: &str) -> LrcResult<()> {
 /// 未来版本将支持持久化到配置文件。
 fn handle_model_use(model_id: &str) -> LrcResult<()> {
     validate_model_id(model_id)?;
-    // 从 engine 层获取环境变量名（避免公开层直接出现受保护术语）
+    // 从 engine 层获取环境变量名（避免在入口层重复定义引擎内部术语）
     let env_var = code_memory::engine::embedder::EMBEDDER_MODEL_ENV_VAR;
     println!("═══════════════════════════════════════════");
     println!("  LRC 设置默认模型");

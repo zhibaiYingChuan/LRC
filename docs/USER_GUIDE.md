@@ -56,7 +56,7 @@ AI 回复："（根据记忆 #3）你之前选择了 PostgreSQL，原因是需�
 
 双击安装并启动，桌面端会自动完成所有配置：**检测 AI 工具 → 写入 MCP 配置 → 写入 AI 规则文件**。完成后重启 IDE 即可使用。
 
-> 💡 **安装包为什么只有几 MB？** 是设计使然——语义模型按需下载（默认轻量模型约 80–100MB；可选高精度模型约 400MB，自动走国内镜像）；**独立的道体推演服务**（`daoti_daemon` / `daoti_assoc`，非本仓库代码）不随包分发。核心引擎源码随本仓库公开于 `core/lrc-algo/`（许可仍为 DaoTi Research License）；这与独立的道体推演服务不是一回事。详见 [README 的许可证说明](../README.md#许可证)。
+> 💡 **安装包为什么只有几 MB？** 是设计使然——语义模型按需下载（默认轻量模型约 80–100MB；可选高精度模型约 400MB，自动走国内镜像）；**独立的道体推演服务**（`daoti_daemon` / `daoti_assoc`，非本仓库代码）不随包分发。核心引擎源码随本仓库公开于 `core/lrc-algo/`，按 Apache License 2.0 授权；独立的道体推演服务不在本仓库范围内。详见 [README 的许可证说明](../README.md#许可证)。
 
 ---
 
@@ -473,4 +473,4 @@ cargo build --release --features server,ml
 | [Smart Match 离线安装](OFFLINE_MODEL_GUIDE.md) | 内网/离线环境配置 |
 | [基准数据](BENCHMARK_v0.10.3.md) | 检索与联想能力的历史实测数据（以当前版本实测为准） |
 
-> 算法概述文档受 DaoTi Research License 保护，不公开分发。如需了解算法原理，请参阅源码 `src/engine/` 目录下的相关模块。
+> 核心引擎源码位于 [`core/lrc-algo/`](../core/lrc-algo/README.md)，按 Apache License 2.0 授权，可自行查阅。

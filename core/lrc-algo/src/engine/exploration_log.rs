@@ -10,7 +10,7 @@
 //   2. 在 src/engine/mod.rs 添加: pub mod exploration_log;
 //   3. 在 MemoryStore/SynthesisEngine 等关键方法中调用 ExplorationLogger
 //
-// 许可证：Apache 2.0（参赛公开层）
+// 许可证：Apache License 2.0（见仓库根目录 LICENSE）
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};

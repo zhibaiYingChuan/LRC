@@ -13,7 +13,7 @@
 | 仓库公开可访问 | 无需登录即可 clone | ✅ github.com/zhibaiYingChuan/LRC |
 | README 含 MCP 配置段 | 用户能照着配起来 | ✅ `README.md:113-137` |
 | 有可下载的发行版 | 至少一个平台的预编译包 | 需确认 Releases 是否含 CLI 二进制 |
-| LICENSE 明确 | 目录站会读 | ✅ `LICENSE` + `LICENSE_CODE` |
+| LICENSE 明确 | 目录站会读 | ✅ 根 `LICENSE` = Apache License 2.0（全仓统一） |
 | 有截图或图标 | 目录站列表页需要 | 待确认（见第五节） |
 
 ---

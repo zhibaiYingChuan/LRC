@@ -39,6 +39,13 @@
 - 现有 MCP 工具与 REST 契约只增不改；不调用 `compress_context` 的宿主行为不变。
 - 规则文件升级保持标记内替换，标记外用户自定义内容保留。
 
+### 许可证变更 · 2026-12-17
+
+- **全仓统一 Apache-2.0**：LRC 仓库整体由分层许可（Apache-2.0 + DaoTi Research License）重许可为 **Apache License 2.0**；
+  更新根 `LICENSE`、`Cargo.toml`、各包清单、README / 核心引擎文档 / 用户指南与安装页面许可说明；
+  删除旧 `LICENSE_CODE`、`core/lrc-algo/LICENSE` 与算法泄露门禁（`scripts/check_algorithm_leak.py` 及对应 CI / Release / 钩子步骤）；
+  新增 `NOTICE` 与 `TRADEMARK.md`（品牌与商标不随 Apache-2.0 授权）。历史版本中的许可记录仅代表当时状态。
+
 ## [0.11.8] - 2026-11-30
 
 > 本版摘要：修复桌面端启动阶段闪退（健康检查进度 u8 溢出）与系统代理导致的 localhost 误判。
@@ -9913,6 +9920,6 @@ HCSE 五层交互韧性审计（L1-L5）虽然覆盖了状态栏/模态框/卡�
 
 ## 许可证说明
 
-- **公开层** (L1): Apache 2.0 — `src/bin/`, `src/persistence/`, `src/chunker.rs`, `static/`, `desktop/`
-- **引擎层** (L2): DaoTi Research License v1.0 — `src/engine/`
+- 2026-12-17 起：LRC 仓库整体统一采用 Apache License 2.0（见根 `LICENSE`、`NOTICE`、`TRADEMARK.md`）。
+- 2026-12-17 之前的版本曾采用分层许可（公开层 Apache 2.0 + 引擎层 DaoTi Research License），详见历史版本记录。
 

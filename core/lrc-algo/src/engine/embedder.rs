@@ -32,8 +32,8 @@ use super::llm_translator::LlmApiConfig;
 
 /// 嵌入模型环境变量名（供 CLI 显示与读取共用）
 ///
-/// 注：此常量定义在 engine 层（非公开层），避免公开层文件直接出现受保护术语。
-/// 公开层（如 `src/bin/server.rs`）应通过此常量引用环境变量名。
+/// 注：此常量定义在 engine 层，供上层模块共享。
+/// 上层模块（如 `src/bin/server.rs`）应通过此常量引用环境变量名。
 pub const EMBEDDER_MODEL_ENV_VAR: &str = "LRC_LUOSHU_MODEL_ID";
 
 // ============================================================

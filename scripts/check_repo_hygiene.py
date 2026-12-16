@@ -45,7 +45,6 @@ DOCS_ALLOW = {
 }
 
 SCRIPTS_ALLOW = {
-    "scripts/check_algorithm_leak.py",
     "scripts/check_repo_hygiene.py",
     "scripts/enable_git_hooks.ps1",
     "scripts/install.ps1",
