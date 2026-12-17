@@ -39,6 +39,13 @@
 - 现有 MCP 工具与 REST 契约只增不改；不调用 `compress_context` 的宿主行为不变。
 - 规则文件升级保持标记内替换，标记外用户自定义内容保留。
 
+### 口径澄清 · 2026-12-18
+
+- `compress_context` 是显式调用的纯计算工具，只在调用方会用返回的 `messages` 替换原历史时生效；
+  它不会改写 Trae 自己保存的会话历史，也不能解除 Trae 的 `4006`（content is too large）。
+  Trae 长会话超限时应调小自定义模型的上下文窗口（让 Trae 自带压缩提前触发），或新开会话后用
+  `absorb` / `recall` 衔接；三份规则模板与桌面端生成规则已同步更正边界表述。
+
 ### 许可证变更 · 2026-12-17
 
 - **全仓统一 Apache-2.0**：LRC 仓库整体由分层许可（Apache-2.0 + DaoTi Research License）重许可为 **Apache License 2.0**；

@@ -87,10 +87,18 @@
 **为什么强制**：没有钩子的工具（Codex / WorkBuddy / 其他 MCP 宿主）不会自动保存上下文，
 不主动调用 `absorb` 就等于这一轮的结论从未存在。
 
-## 七、上下文压缩（可选）
+## 七、上下文压缩（可选，先读边界）
 
-需要压缩长会话（上下文接近窗口上限）时，可调用 LRC 的 `compress_context`
+`compress_context` 是**纯计算工具**：只有调用方自己持有消息列表，并会拿返回的 `messages` 替换原历史时才有效
 （没有 MCP 时用 REST `POST /v1/context/compress`，只有 shell 时用 `lrc compress <messages.json|-> --json`）：
 输入 OpenAI 风格消息数组，返回「system 原文 + 摘要 checkpoint + 最近消息」的可回灌消息列表，
-以及可再交给 `absorb` 的 `facts`。LRC 不拦截、不替换宿主的压缩动作；
+以及可再交给 `absorb` 的 `facts`。
+
+**宿主不会用工具返回值替换历史时（如 Trae），不能靠它解除上下文超限**：LRC 不拦截、不替换宿主压缩，
+也不会改写宿主保存的会话历史；Trae 报 `4006`（content is too large）时，正确处置是：
+
+1. 先用 `remember` / `[LRC]` 把当前结论落库；
+2. 提醒用户新开短上下文会话，用 `recall` 取回结论再继续；
+3. 不要声称已经压缩了宿主上下文，也不要反复重试原会话。
+
 压缩只生成有损 checkpoint，关键结论仍**必须**靠 `remember` / `[LRC]` 沉淀与 `recall` 取回。

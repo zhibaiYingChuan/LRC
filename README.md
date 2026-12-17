@@ -213,6 +213,9 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 **上下文压缩**：`compress_context`（MCP）/ `POST /v1/context/compress` / `lrc compress`
 把长会话压成「system 原文 + 摘要 checkpoint + 最近消息」的可回灌消息，并返回可交给 `absorb` 的 `facts`；
 纯计算不写库，LRC 不拦截、不替换宿主自己的压缩，只在调用方需要时显式调用。
+**边界**：只有调用方自己持有消息列表、并会用返回的 `messages` 替换原历史时才有效；它不会改写
+Trae 等宿主自己保存的会话，**不能**解除 Trae 的 `4006`（content is too large）。Trae 报 4006 时应调小
+该自定义模型的上下文窗口以提前触发 Trae 自带压缩，或新开会话后用 `recall` 取回结论。
 请求体上限：`/v1` 默认 2 MiB，仅资产上传（14 MiB）、`/v1/context/compress` 与 `/mcp`（32 MiB，对齐 CLI stdin 上限）放宽。
 
 ### 检索

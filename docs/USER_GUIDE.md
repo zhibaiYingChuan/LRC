@@ -300,11 +300,15 @@ code-memory-server --src-dir ./src --stdio \
 | **代码搜索** | `search_code` `codebase_stats` | 关键词定位代码、查看索引状态 |
 | **记忆管理** | `remember` `batch_remember` `recall` `forget` `update_memory` `list_memories` `memory_stats` `archive` `correct_memory` `recall_enhanced` | 写入、批量写入、检索、删除、更新、列表、统计、归档、修正、增强检索 |
 | **任务沉淀** | `absorb` | 任务结束后过滤噪声、去重并沉淀结论 |
-| **上下文压缩** | `compress_context` | 长会话压缩为摘要 checkpoint + 最近消息（纯计算，不写库） |
+| **上下文压缩** | `compress_context` | 长会话压缩为摘要 checkpoint + 最近消息（纯计算，不写库；不改变宿主会话历史） |
 | **联想** | `associations` `association_graph` | 查看直接关联 / 多跳联想图 |
 | **系统监控** | `system_health` | 查看系统健康状态 |
 
 以上为当前公开的 17 个工具；实际数量与名称以运行中的 `tools/list` 返回为准。
+
+> `compress_context` 是纯计算工具，只在调用方自己持有消息列表、并会用返回的 `messages` 替换原历史时生效；
+> 它不会改写 Trae 自己保存的会话历史，也不能解除 Trae 的 `4006`（content is too large）。
+> Trae 长会话超限时：调小该自定义模型的上下文窗口，让 Trae 自带的上下文压缩提前触发；或新开会话后用 `recall` 取回已沉淀结论。
 
 ### 手动配置 MCP（CLI 用户）
 

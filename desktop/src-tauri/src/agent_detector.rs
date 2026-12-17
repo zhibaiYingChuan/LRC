@@ -3353,17 +3353,20 @@ recall(query="<模块名或关键词>", top_k=3)
 
 ---
 
-### 规则 7：上下文接近上限时用 `compress_context` 压缩（可选）
+### 规则 7：上下文压缩的显式用法与边界（可选）
 
-当上下文接近窗口上限、需要压缩长会话时，调用 `compress_context`：
+`compress_context` 是纯计算工具：只有调用方自己持有消息列表、并会用返回的 `messages` 替换原历史时才有效。
 
 - 输入 OpenAI 风格消息数组（`messages`），可选 `max_chars`（默认 48000）、`keep_recent`（默认 6）、
   `keep_system`、`max_summary_chars`、`max_recent_message_chars`、`max_facts`；
 - 返回「system 原文 + 摘要 checkpoint + 最近消息」的可回灌 `messages`、摘要 `summary`、
   可再交给 `absorb` 的 `facts` 与统计 `stats`；
 - 没有 MCP 时可用 REST `POST /v1/context/compress` 或 `lrc compress <messages.json|-> --json`；
-- LRC 不拦截、不替换宿主的压缩动作；压缩只生成有损 checkpoint，
-  关键结论仍必须靠 `remember` / `[LRC]` 沉淀与 `recall` 取回。
+- LRC 不拦截、不替换宿主的压缩动作；在 Trae 里也不会用它改写 Trae 自己保存的会话历史，
+  **不能**靠它解除 Trae 的 `4006`（content is too large）；
+- 遇到上下文接近上限或 Trae `4006`：先用 `remember` / `[LRC]` 沉淀结论，再提醒用户新开短上下文会话
+  并用 `recall` 取回；不要声称已经压缩了宿主上下文；
+- 压缩只生成有损 checkpoint，关键结论仍必须靠 `remember` / `[LRC]` 沉淀与 `recall` 取回。
 
 ---
 
@@ -3401,7 +3404,7 @@ recall(query="<模块名或关键词>", top_k=3)
 | `update_memory` | 更新已有记忆 | memory_id（记忆 ID）、content（新内容） |
 | `forget` | 删除记忆 | memory_id（记忆 ID） |
 | `list_memories` | 列出记忆库 | 支持分页、过滤、排序 |
-| `compress_context` | 压缩长会话上下文（纯计算，不写库） | messages（OpenAI 风格消息数组）、max_chars、keep_recent、keep_system、max_summary_chars、max_recent_message_chars、max_facts |
+| `compress_context` | 压缩长会话上下文（纯计算，不写库；不改变宿主会话历史） | messages（OpenAI 风格消息数组）、max_chars、keep_recent、keep_system、max_summary_chars、max_recent_message_chars、max_facts |
 
 **记忆类型**：
 - `code_context` — 代码位置和结构（如"路由模块位于 routes.rs，核心函数 setup_routes()"）
@@ -3840,7 +3843,7 @@ mod tests {
 
         // 模拟同版本的旧规则文件：缺少规则 7
         let old_without_rule7 = generated.replace(
-            "### 规则 7：上下文接近上限时用 `compress_context` 压缩（可选）",
+            "### 规则 7：上下文压缩的显式用法与边界（可选）",
             "### 规则 7：已移除",
         );
         assert!(
