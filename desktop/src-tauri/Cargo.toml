@@ -1,6 +1,6 @@
 [package]
 name = "lrc-desktop"
-version = "0.11.9"
+version = "0.11.10"
 description = "LRC Desktop — 本地优先的 AI 代码记忆桌面应用"
 authors = ["LRC Team"]
 license = "Apache-2.0"

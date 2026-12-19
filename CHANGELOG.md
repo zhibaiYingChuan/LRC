@@ -7,6 +7,66 @@
 > 同一版本内**分日期的补充说明**一律用 `###` 子标题，例如 `### 0.9.8 同版本补充 · 2026-09-17`。
 > （历史欠账：`[0.9.8]` 曾出现 3 次、`[0.8.23]` 曾出现 2 次，已按本约定降级为子标题。）
 
+## [0.11.10] - 2026-12-19
+
+> 本版摘要：**跨宿主会话交接通用化**（REST / MCP / CLI 统一交接卡 + 通用规则 8 + Trae / Claude Code 钩子适配）、**长会话治理闭环**、全仓 Apache-2.0 重许可与 `compress_context` 口径澄清。
+
+### 跨宿主会话交接通用化 · 2026-12-19
+
+- **服务端统一交接卡核心**：新增 `src/context_handoff.rs` 与 `POST /v1/context/handoff`（请求
+  `session_id` / `variant` / `max_chars` / `max_items` / `user_id`），服务端统一做
+  `event_id == "session:<sid>"` 精确过滤、`model_declared` 标签、类型标签、去重、单条 160 字与
+  字符预算截断（默认 800，低于 300 回落 800，上限 4000）；空会话返回空卡不报错，多租户缺 `user_id` 返回 `scope_required`。
+- **MCP 与 CLI 入口**：新增 MCP 工具 `session_handoff`（第 18 个工具）与
+  `lrc handoff --session-id <S> [--variant V] [--max-chars N] [--max-items N] [--json]`；
+  REST / MCP / CLI 共用同一实现。
+- **通用规则与宿主适配**：`agent_detector.rs` 抽出「规则 8：长会话治理与会话交接（通用，强制）」注入所有宿主规则模板
+  （含 `session_handoff` 工具说明），Trae 的 `/compact` 按钮、CompactFake 与 `4006` 处置改为「规则 8 补充（Trae 专属）」；
+  `integrations/rules/` 三份模板与 MCP `instructions` 同步分发。
+- **Trae 钩子瘦身**：`user-prompt-submit.ps1` 的交接卡改走 `/v1/context/handoff`（不再在 PowerShell 内重复
+  `/v1/memories/list` 过滤/去重/预算逻辑），保留压缩识别、状态机、兜底卡与索引预算；`stop.ps1` 改用
+  `HttpWebRequest` 同时设 `Timeout` + `ReadWriteTimeout` 并关闭 `Expect: 100-continue`。
+- **Claude Code 适配器升级**：`PreCompact` 改为 distill → `/v1/context/absorb`（带 `session_id` 写入本会话交接池，
+  按 distill `tags` 还原 `constraint`/`conclusion`/`error` 语义类型并剥离正文 `[决策]` 等前缀，旧版 sidecar 自动退回 migrate）；
+  `SessionStart(source=compact)` 优先调用 `/v1/context/handoff` 注入交接卡，
+  空卡回退全局索引；新增 `Stop` 钩子做 `/v1/context/absorb` WAL（支持 `last_assistant_message` 或 transcript 尾部提取）；
+  POST 正文统一走 `--data-binary @-` 避免 Windows 命令行代码页乱码；端到端测试 52 项通过。
+
+### 长会话治理闭环 · 2026-12-19
+
+- **Trae 规则 8（仅 Trae / Trae CN 生成）**：新增「长会话治理（Trae 上下文压缩闭环）」——压缩前用 `[LRC]` /
+  `remember` 落库 → 提醒用户点击对话底部的上下文使用率（`◐ N%`）→「上下文使用率」面板的「压缩」按钮触发宿主
+  CompactFake → 压缩后用 `recall` 恢复细节；实测点击按钮后 Trae 发出 `/compact` 指令消息（UserPromptSubmit
+  钩子 `prompt` 为 `/compact `、无 query 字段），该入口仅内置 Agent 生效（`/compact` 同时也是 TRAE CLI 命令）；
+  遇到 `4006` 先落库再建议新开短会话或调小自定义模型「上下文窗口-输入/输出」；禁止宣称 `compress_context` 能压 Trae 历史。
+- **Trae `UserPromptSubmit` Hook**：按 `session_id` 记录用户轮次（临时目录 JSON，仅计数与标记），
+  每 `LRC_GOVERNANCE_TURNS` 轮（默认 8，`0` 关闭）注入 `【LRC 会话治理】`；识别压缩消息（`/compact` 或
+  `slash_command compact` action query）后记录待恢复标记并重置轮次，下一条正常 prompt 强制注入记忆索引与
+  「上下文压缩后恢复」提示。状态读写异常静默降级，不阻塞对话，不影响原有 recall/提醒链路。
+- **结构化交接卡与注入预算（2026-12-19 补充）**：压缩后优先向 `/v1/memories/list`（`session_id` 作用域 +
+  `model_declared` 标签，客户端再按 `event_id == "session:<sid>"` 精确过滤）取本会话已沉淀 `[LRC]` 结论，
+  生成带类型标签的 `【LRC 交接卡】`（去重、最多 12 条、单条最多 160 字、受 `LRC_HANDOFF_MAX_CHARS` 预算
+  截断；无数据时回退原有索引 + 恢复提示）；`SessionStart` 与 `UserPromptSubmit` 的索引/交接卡统一按
+  `LRC_INJECT_MAX_CHARS` / `LRC_HANDOFF_MAX_CHARS`（下限 300）截断并去重，`LRC_HOOK_LOG` 可记录注入统计。
+  另实测超窗/长任务中的自动压缩（session 6b1d5850 06:35 CompactFake）不发 `/compact` UserPromptSubmit、无法置
+  pending，故正常轮次（turn≥2）附带小预算「自动压缩兜底」交接卡（`LRC_HANDOFF_FALLBACK=0` 关闭）。
+  HTTP 请求改用 `HttpWebRequest` 同时设 `Timeout`+`ReadWriteTimeout`：交接卡/兜底 2s + 索引 4s（最坏 6s，
+  低于钩子 10s 总超时；响应体读取同样受限）。
+
+### 口径澄清 · 2026-12-18
+
+- `compress_context` 是显式调用的纯计算工具，只在调用方会用返回的 `messages` 替换原历史时生效；
+  它不会改写 Trae 自己保存的会话历史，也不能解除 Trae 的 `4006`（content is too large）。
+  Trae 长会话超限时应调小自定义模型的上下文窗口（让 Trae 自带压缩提前触发），或新开会话后用
+  `absorb` / `recall` 衔接；三份规则模板与桌面端生成规则已同步更正边界表述。
+
+### 许可证变更 · 2026-12-17
+
+- **全仓统一 Apache-2.0**：LRC 仓库整体由分层许可（Apache-2.0 + DaoTi Research License）重许可为 **Apache License 2.0**；
+  更新根 `LICENSE`、`Cargo.toml`、各包清单、README / 核心引擎文档 / 用户指南与安装页面许可说明；
+  删除旧 `LICENSE_CODE`、`core/lrc-algo/LICENSE` 与算法泄露门禁（`scripts/check_algorithm_leak.py` 及对应 CI / Release / 钩子步骤）；
+  新增 `NOTICE` 与 `TRADEMARK.md`（品牌与商标不随 Apache-2.0 授权）。历史版本中的许可记录仅代表当时状态。
+
 ## [0.11.9] - 2026-12-16
 
 > 本版摘要：**宿主无关的会话上下文压缩**（REST / MCP / CLI 三入口 + 规则与桌面端接线），并修正 `context_distill` 去重复杂度。
@@ -38,61 +98,6 @@
 
 - 现有 MCP 工具与 REST 契约只增不改；不调用 `compress_context` 的宿主行为不变。
 - 规则文件升级保持标记内替换，标记外用户自定义内容保留。
-
-### 口径澄清 · 2026-12-18
-
-- `compress_context` 是显式调用的纯计算工具，只在调用方会用返回的 `messages` 替换原历史时生效；
-  它不会改写 Trae 自己保存的会话历史，也不能解除 Trae 的 `4006`（content is too large）。
-  Trae 长会话超限时应调小自定义模型的上下文窗口（让 Trae 自带压缩提前触发），或新开会话后用
-  `absorb` / `recall` 衔接；三份规则模板与桌面端生成规则已同步更正边界表述。
-
-### 长会话治理闭环 · 2026-12-19
-
-- **Trae 规则 8（仅 Trae / Trae CN 生成）**：新增「长会话治理（Trae 上下文压缩闭环）」——压缩前用 `[LRC]` /
-  `remember` 落库 → 提醒用户点击对话底部的上下文使用率（`◐ N%`）→「上下文使用率」面板的「压缩」按钮触发宿主
-  CompactFake → 压缩后用 `recall` 恢复细节；实测点击按钮后 Trae 发出 `/compact` 指令消息（UserPromptSubmit
-  钩子 `prompt` 为 `/compact `、无 query 字段），该入口仅内置 Agent 生效（`/compact` 同时也是 TRAE CLI 命令）；
-  遇到 `4006` 先落库再建议新开短会话或调小自定义模型「上下文窗口-输入/输出」；禁止宣称 `compress_context` 能压 Trae 历史。
-- **Trae `UserPromptSubmit` Hook**：按 `session_id` 记录用户轮次（临时目录 JSON，仅计数与标记），
-  每 `LRC_GOVERNANCE_TURNS` 轮（默认 8，`0` 关闭）注入 `【LRC 会话治理】`；识别压缩消息（`/compact` 或
-  `slash_command compact` action query）后记录待恢复标记并重置轮次，下一条正常 prompt 强制注入记忆索引与
-  「上下文压缩后恢复」提示。状态读写异常静默降级，不阻塞对话，不影响原有 recall/提醒链路。
-- **结构化交接卡与注入预算（2026-12-19 补充）**：压缩后优先向 `/v1/memories/list`（`session_id` 作用域 +
-  `model_declared` 标签，客户端再按 `event_id == "session:<sid>"` 精确过滤）取本会话已沉淀 `[LRC]` 结论，
-  生成带类型标签的 `【LRC 交接卡】`（去重、最多 12 条、单条最多 160 字、受 `LRC_HANDOFF_MAX_CHARS` 预算
-  截断；无数据时回退原有索引 + 恢复提示）；`SessionStart` 与 `UserPromptSubmit` 的索引/交接卡统一按
-  `LRC_INJECT_MAX_CHARS` / `LRC_HANDOFF_MAX_CHARS`（下限 300）截断并去重，`LRC_HOOK_LOG` 可记录注入统计。
-  另实测超窗/长任务中的自动压缩（session 6b1d5850 06:35 CompactFake）不发 `/compact` UserPromptSubmit、无法置
-  pending，故正常轮次（turn≥2）附带小预算「自动压缩兜底」交接卡（`LRC_HANDOFF_FALLBACK=0` 关闭）。
-  HTTP 请求改用 `HttpWebRequest` 同时设 `Timeout`+`ReadWriteTimeout`：交接卡/兜底 2s + 索引 4s（最坏 6s，
-  低于钩子 10s 总超时；响应体读取同样受限）。
-
-### 跨宿主会话交接通用化 · 2026-12-19
-
-- **服务端统一交接卡核心**：新增 `src/context_handoff.rs` 与 `POST /v1/context/handoff`（请求
-  `session_id` / `variant` / `max_chars` / `max_items` / `user_id`），服务端统一做
-  `event_id == "session:<sid>"` 精确过滤、`model_declared` 标签、类型标签、去重、单条 160 字与
-  字符预算截断（默认 800，夹取 300~4000）；空会话返回空卡不报错，多租户缺 `user_id` 返回 `scope_required`。
-- **MCP 与 CLI 入口**：新增 MCP 工具 `session_handoff`（第 18 个工具）与
-  `lrc handoff --session-id <S> [--variant V] [--max-chars N] [--max-items N] [--json]`；
-  REST / MCP / CLI 共用同一实现。
-- **通用规则与宿主适配**：`agent_detector.rs` 抽出「规则 8：长会话治理与会话交接（通用，强制）」注入所有宿主规则模板
-  （含 `session_handoff` 工具说明），Trae 的 `/compact` 按钮、CompactFake 与 `4006` 处置改为「规则 8 补充（Trae 专属）」；
-  `integrations/rules/` 三份模板与 MCP `instructions` 同步分发。
-- **Trae 钩子瘦身**：`user-prompt-submit.ps1` 的交接卡改走 `/v1/context/handoff`（不再在 PowerShell 内重复
-  `/v1/memories/list` 过滤/去重/预算逻辑），保留压缩识别、状态机、兜底卡与索引预算。
-- **Claude Code 适配器升级**：`PreCompact` 改为 distill → `/v1/context/absorb`（带 `session_id` 写入本会话交接池，
-  按 distill `tags` 还原 `constraint`/`conclusion`/`error` 语义类型并剥离正文 `[决策]` 等前缀，旧版 sidecar 自动退回 migrate）；
-  `SessionStart(source=compact)` 优先调用 `/v1/context/handoff` 注入交接卡，
-  空卡回退全局索引；新增 `Stop` 钩子做 `/v1/context/absorb` WAL（支持 `last_assistant_message` 或 transcript 尾部提取）；
-  POST 正文统一走 `--data-binary @-` 避免 Windows 命令行代码页乱码；端到端测试 52 项通过。
-
-### 许可证变更 · 2026-12-17
-
-- **全仓统一 Apache-2.0**：LRC 仓库整体由分层许可（Apache-2.0 + DaoTi Research License）重许可为 **Apache License 2.0**；
-  更新根 `LICENSE`、`Cargo.toml`、各包清单、README / 核心引擎文档 / 用户指南与安装页面许可说明；
-  删除旧 `LICENSE_CODE`、`core/lrc-algo/LICENSE` 与算法泄露门禁（`scripts/check_algorithm_leak.py` 及对应 CI / Release / 钩子步骤）；
-  新增 `NOTICE` 与 `TRADEMARK.md`（品牌与商标不随 Apache-2.0 授权）。历史版本中的许可记录仅代表当时状态。
 
 ## [0.11.8] - 2026-11-30
 
