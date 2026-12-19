@@ -94,11 +94,29 @@
 输入 OpenAI 风格消息数组，返回「system 原文 + 摘要 checkpoint + 最近消息」的可回灌消息列表，
 以及可再交给 `absorb` 的 `facts`。
 
-**宿主不会用工具返回值替换历史时（如 Trae），不能靠它解除上下文超限**：LRC 不拦截、不替换宿主压缩，
-也不会改写宿主保存的会话历史；Trae 报 `4006`（content is too large）时，正确处置是：
+**宿主不会用工具返回值替换历史时，不能靠它解除上下文超限**：LRC 不拦截、不替换宿主压缩，
+也不会改写宿主保存的会话历史；宿主报上下文超限（content is too large）时，正确处置是：
 
 1. 先用 `remember` / `[LRC]` 把当前结论落库；
 2. 提醒用户新开短上下文会话，用 `recall` 取回结论再继续；
 3. 不要声称已经压缩了宿主上下文，也不要反复重试原会话。
 
 压缩只生成有损 checkpoint，关键结论仍**必须**靠 `remember` / `[LRC]` 沉淀与 `recall` 取回。
+
+## 八、长会话治理与会话交接（强制）
+
+适用所有宿主（无 Hook 的 Codex / DSH / 通用 MCP 宿主同样遵守）：
+
+1. **压缩前落库**：阶段交付 / 长任务节点以及提醒用户压缩或上下文接近上限之前，先把当前目标、
+   已定决策、约束、未完成项与下一步写入 `remember`（或在最终回复末尾输出 `[LRC]` 结论块，
+   由 Stop/notify 钩子 `absorb` 自动沉淀）。
+2. **压缩后 / 新会话恢复**：宿主提供 `session_handoff` 工具且能拿到当前会话 ID 时，必须调用
+   `session_handoff(session_id="<当前会话>", variant="上下文压缩后恢复")` 取回本会话已沉淀结论
+   （带类型标签、去重与字符预算的 `【LRC 交接卡】`）；钩子已注入交接卡时优先使用它；
+   拿不到 session_id（无 Hook 载荷的宿主）或卡片为空时直接回退 `recall` 取回全文，不要编造 session_id。
+   无 MCP 时可用 `lrc handoff --session-id <S>` 或 `POST /v1/context/handoff`；仍为空则回退 `recall`。
+   涉及历史 / 偏好 / 既有决策时不得凭宿主摘要猜，也不要直接 Read/Grep 全库翻找。
+3. **上下文超限 / content is too large 类错误**：先用 `remember` / `[LRC]` 落库当前结论，再新开短上下文
+   会话并用 `recall` / `session_handoff` 恢复；不要在原会话反复重试。
+4. **不夸大**：LRC 不拦截、不替代宿主的压缩动作，也不会改写宿主保存的会话历史；`compress_context`
+   只生成有损 checkpoint，关键结论仍必须靠 `remember` / `[LRC]` 沉淀与 `recall` / `session_handoff` 取回。

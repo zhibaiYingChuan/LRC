@@ -300,15 +300,23 @@ code-memory-server --src-dir ./src --stdio \
 | **代码搜索** | `search_code` `codebase_stats` | 关键词定位代码、查看索引状态 |
 | **记忆管理** | `remember` `batch_remember` `recall` `forget` `update_memory` `list_memories` `memory_stats` `archive` `correct_memory` `recall_enhanced` | 写入、批量写入、检索、删除、更新、列表、统计、归档、修正、增强检索 |
 | **任务沉淀** | `absorb` | 任务结束后过滤噪声、去重并沉淀结论 |
+| **会话交接** | `session_handoff` | 取本会话已沉淀结论生成交接卡（类型/去重/字符预算，跨宿主通用） |
 | **上下文压缩** | `compress_context` | 长会话压缩为摘要 checkpoint + 最近消息（纯计算，不写库；不改变宿主会话历史） |
 | **联想** | `associations` `association_graph` | 查看直接关联 / 多跳联想图 |
 | **系统监控** | `system_health` | 查看系统健康状态 |
 
-以上为当前公开的 17 个工具；实际数量与名称以运行中的 `tools/list` 返回为准。
+以上为当前公开的 18 个工具；实际数量与名称以运行中的 `tools/list` 返回为准。
 
+> `session_handoff`（REST `POST /v1/context/handoff`、CLI `lrc handoff --session-id <S>`）是跨宿主通用的会话交接能力：
+> 从本会话已沉淀的 `[LRC]` 结论生成带类型标签、去重与字符预算的 `【LRC 交接卡】`；所有宿主规则模板与 MCP instructions
+> 均分发「长会话治理与会话交接」通用规则，Trae 的 `/compact` 按钮与 `4006` 处置仅作为 Trae 专属补充。
 > `compress_context` 是纯计算工具，只在调用方自己持有消息列表、并会用返回的 `messages` 替换原历史时生效；
 > 它不会改写 Trae 自己保存的会话历史，也不能解除 Trae 的 `4006`（content is too large）。
-> Trae 长会话超限时：调小该自定义模型的上下文窗口，让 Trae 自带的上下文压缩提前触发；或新开会话后用 `recall` 取回已沉淀结论。
+> Trae IDE（内置 Agent）的手动压缩入口是：点击对话底部的上下文使用率（如 `◐ 4%`）→「上下文使用率」面板的
+> 「压缩」按钮触发宿主自带的上下文压缩（CompactFake）；实测点击后 Trae 发出 `/compact` 指令消息并完成压缩（约 30~40 秒），
+> 该入口仅内置 Agent 生效，`/compact` 同时也是 TRAE CLI 命令。
+> LRC 的 Trae Hook 会在压缩前用 `absorb` 落库、压缩后优先注入本会话结论生成的「交接卡」（受字符预算约束并去重）并用 `recall` 取回细节，并按轮次提醒点击压缩按钮；超窗自动压缩不发 `/compact` 钩子消息，由每轮小预算交接卡兜底。
+> Trae 长会话超限时：调小该自定义模型的「上下文窗口-输入/输出」，让 Trae 自带的上下文压缩提前触发；或新开会话后用 `recall` 取回已沉淀结论。
 
 ### 手动配置 MCP（CLI 用户）
 

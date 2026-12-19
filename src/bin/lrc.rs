@@ -104,9 +104,11 @@ const KNOWN_VALUES: &[&str] = &[
     "max-summary-chars",
     "max-recent-message-chars",
     "max-facts",
+    "variant",
 ];
 
 /// CLI 统一错误。携带退出码语义，便于 main 直接映射。
+#[derive(Debug)]
 enum CliError {
     /// 参数非法
     Arg(String),
@@ -179,6 +181,7 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         "distill" => cmd_distill(rest),
         "compress" => cmd_compress(rest),
         "absorb" => cmd_absorb(rest),
+        "handoff" => cmd_handoff(rest),
         "migrate" => cmd_migrate(rest),
         "backup" => cmd_backup(rest),
         "reclassify" => cmd_reclassify(rest),
@@ -220,6 +223,8 @@ fn print_usage() {
   lrc compress <messages.json|-> [选项]
                                      会话上下文压缩（返回可回灌模型的消息，不写库）
   lrc absorb [文本|-] [选项]         任务结束自动沉淀（过滤/去重/写库）
+  lrc handoff --session-id <S> [选项]
+                                     会话交接卡（取本会话已沉淀结论，带预算/去重）
   lrc migrate < - | --file P >       把提炼结果批量写入（幂等，自动分批）
   lrc backup [--mode full|core]     为当前实例创建记忆快照（默认 full）
   lrc reclassify [选项]              全库重编码（默认异步启动）
@@ -264,6 +269,13 @@ absorb 选项:
   --max-items <N>     单次最多处理条数，默认 10
   --dry-run           只返回判定结果，不写库
   输入为宿主钩子 JSON 时，自动提取 last_assistant_message / session_id
+
+handoff 选项:
+  --session-id <S>    宿主会话 ID（必填；也可作为位置参数传入）
+  --variant <V>       展示变体（缺省「会话交接」；含「自动压缩」时使用自动压缩脚注）
+  --max-chars <N>     交接卡字符预算，默认 800（低于 300 回落 800，上限 4000）
+  --max-items <N>     最多结论条数，默认 12（最大 50）
+  --user-id <U>       用户级隔离（多租户域必填）
 
 compress 选项:
   --max-chars <N>                压缩后文本负载字符预算，默认 48000
@@ -2351,6 +2363,96 @@ fn cmd_absorb(args: &[String]) -> Result<u8, CliError> {
     })
 }
 
+/// `lrc handoff` —— 取本会话交接卡（跨宿主通用能力，v0.11.10）。
+///
+/// 只做 HTTP 转发；过滤/去重/预算截断统一在服务端 `context_handoff` 模块实现，
+/// CLI 不复制业务口径。stdout 默认直接输出可注入上下文的卡片文本；无结论时输出为空。
+fn cmd_handoff(args: &[String]) -> Result<u8, CliError> {
+    let parsed = parse_args(args)?;
+    if parsed.flag("help") {
+        print_usage();
+        return Ok(EXIT_OK);
+    }
+    if parsed.positional.len() > 1 {
+        return Err(CliError::Arg(
+            "handoff 最多接受一个位置参数作为 session_id".to_string(),
+        ));
+    }
+
+    let session_id = parsed
+        .value("session-id")
+        .map(str::to_string)
+        .or_else(|| parsed.positional.first().cloned())
+        .filter(|sid| !sid.trim().is_empty());
+    let Some(session_id) = session_id else {
+        return Err(CliError::Arg(
+            "handoff 需要 --session-id <S>（或位置参数 <session_id>）".to_string(),
+        ));
+    };
+    let max_chars = match parsed.value("max-chars") {
+        Some(_) => Some(parsed.value_usize("max-chars", 0)?),
+        None => None,
+    };
+    let max_items = match parsed.value("max-items") {
+        Some(_) => Some(parsed.value_usize("max-items", 0)?),
+        None => None,
+    };
+
+    let mut client = build_client(&parsed, Duration::from_secs(10))?;
+    ensure_daemon(&mut client, allow_spawn(&parsed))?;
+
+    let started = Instant::now();
+    let body = json!({
+        "session_id": session_id,
+        "user_id": parsed.value("user-id"),
+        "variant": parsed.value("variant"),
+        "max_chars": max_chars,
+        "max_items": max_items,
+    });
+    let response = client.send("POST", "/v1/context/handoff", Some(&body))?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if let Some(error) = response.get("error").and_then(Value::as_str) {
+        let message = response
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(error);
+        return Err(CliError::Server(format!("handoff 失败: {message}")));
+    }
+
+    let text = response.get("text").and_then(Value::as_str).unwrap_or("");
+    let count = response.get("count").and_then(Value::as_u64).unwrap_or(0);
+    let truncated = response
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let variant = response
+        .get("variant")
+        .and_then(Value::as_str)
+        .unwrap_or("会话交接");
+
+    if parsed.flag("json") {
+        print_json(&json!({
+            "schema_version": SCHEMA_VERSION,
+            "ok": true,
+            "session_id": response.get("session_id").and_then(Value::as_str).unwrap_or(session_id.as_str()),
+            "variant": variant,
+            "count": count,
+            "truncated": truncated,
+            "chars": text.chars().count(),
+            "text": text,
+            "items": response.get("items").cloned().unwrap_or_else(|| json!([])),
+            "elapsed_ms": elapsed_ms,
+        }))?;
+    } else if !text.is_empty() {
+        println!("{text}");
+    }
+    if text.is_empty() {
+        Ok(EXIT_EMPTY)
+    } else {
+        Ok(EXIT_OK)
+    }
+}
+
 /// `lrc reclassify` —— 全库重编码（C2：异步启动 / 进度 / 取消 / 续跑）。
 ///
 /// 默认**异步启动后立即返回**：11k 库在单核上需数分钟，CLI 不应阻塞终端。
@@ -3880,5 +3982,145 @@ mod parse_args_tests {
             build_compress_body(&bad, vec![json!({"role": "user", "content": "hi"})]),
             Err(CliError::Arg(_))
         ));
+    }
+
+    /// 启动一个最小 HTTP mock：响应 /health 与 /v1/context/handoff（各一次连接）。
+    fn spawn_mock_lrc(handoff_body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定 mock 端口");
+        let addr = listener.local_addr().expect("读取 mock 地址");
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                let first = head.lines().next().unwrap_or("").to_string();
+                if head.to_ascii_lowercase().contains("expect: 100-continue") {
+                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let header_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .unwrap_or(buf.len());
+                let mut body_len = buf.len().saturating_sub(header_end);
+                while body_len < content_length {
+                    let n = match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    body_len += n;
+                }
+                let (status, body) = if first.starts_with("GET /health") {
+                    ("200 OK", r#"{"service":"loong-recall","version":"test"}"#)
+                } else if first.starts_with("POST /v1/context/handoff") {
+                    ("200 OK", handoff_body)
+                } else {
+                    ("404 Not Found", r#"{"error":"not_found"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
+    #[test]
+    fn handoff_cli_parses_options_and_requires_session() {
+        let parsed = match parse_args(&argv(&[
+            "handoff",
+            "--session-id",
+            "sess-1",
+            "--variant",
+            "上下文压缩后恢复",
+            "--max-chars",
+            "300",
+            "--max-items",
+            "6",
+            "--user-id",
+            "u1",
+        ])) {
+            Ok(parsed) => parsed,
+            Err(_) => panic!("合法 handoff 参数应解析成功"),
+        };
+        assert_eq!(parsed.value("session-id"), Some("sess-1"));
+        assert_eq!(parsed.value("variant"), Some("上下文压缩后恢复"));
+        assert_eq!(parsed.value("max-chars"), Some("300"));
+        assert_eq!(parsed.value("max-items"), Some("6"));
+        assert_eq!(parsed.value("user-id"), Some("u1"));
+        assert!(matches!(cmd_handoff(&argv(&[])), Err(CliError::Arg(_))));
+    }
+
+    #[test]
+    fn handoff_cli_returns_empty_exit_code_and_ok() {
+        let (base, handle) = spawn_mock_lrc(
+            r#"{"session_id":"sess-cli","variant":"会话交接","text":"","count":0,"truncated":false,"items":[]}"#,
+        );
+        let code = cmd_handoff(&argv(&[
+            "--session-id",
+            "sess-cli",
+            "--base",
+            &base,
+            "--no-spawn",
+        ]))
+        .expect("空卡应正常返回退出码");
+        assert_eq!(code, EXIT_EMPTY);
+        handle.join().expect("mock 线程结束");
+
+        let (base2, handle2) = spawn_mock_lrc(
+            r#"{"session_id":"sess-cli","variant":"会话交接","text":"【LRC 交接卡】\n- [决策] x","count":1,"truncated":false,"items":[]}"#,
+        );
+        let code2 = cmd_handoff(&argv(&[
+            "--session-id",
+            "sess-cli",
+            "--base",
+            &base2,
+            "--no-spawn",
+        ]))
+        .expect("有卡应正常返回退出码");
+        assert_eq!(code2, EXIT_OK);
+        handle2.join().expect("mock 线程结束");
+    }
+
+    #[test]
+    fn handoff_cli_maps_server_error() {
+        let (base, handle) = spawn_mock_lrc(r#"{"error":"handoff_failed","message":"boom"}"#);
+        let error = cmd_handoff(&argv(&[
+            "--session-id",
+            "sess-cli",
+            "--base",
+            &base,
+            "--no-spawn",
+        ]))
+        .expect_err("服务端 error 字段应映射为 CliError::Server");
+        assert!(matches!(error, CliError::Server(_)));
+        handle.join().expect("mock 线程结束");
     }
 }

@@ -33,6 +33,17 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/hooks/lrc-stop.sh",
+            "timeout": 8
+          }
+        ]
+      }
     ]
   }
 }

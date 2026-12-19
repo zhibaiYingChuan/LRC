@@ -1,8 +1,9 @@
 ﻿# LRC Stop Hook（Trae / Windows PowerShell）
 #
 # 触发时机：每轮任务结束（模型停止输出后）。
-# 职责（WAL）：把本轮最终回复交给 /v1/context/absorb，沉淀为低权重摘要，
-#              让宿主压缩上下文时不必再"记住"这些结论。
+# 职责（长会话治理的「压缩前落库」环节 + WAL）：把本轮最终回复交给
+#              /v1/context/absorb，沉淀为低权重摘要（含 [LRC] 块时按模型声明识别），
+#              确保用户随后触发上下文压缩（上下文使用率面板「压缩」按钮）或新开会话时关键结论已经落库、不随摘要丢失。
 #
 # 输出约定：Stop 钩子的 stdout 会被回灌给模型，本脚本**不输出任何内容**。
 # 失败策略：任何异常都 exit 0，绝不阻塞或打断对话。
@@ -41,6 +42,7 @@ try {
             if ($Obj.stop_hook_active -eq $true) { exit 0 }
             if ($Obj.last_assistant_message) { $Text = [string]$Obj.last_assistant_message }
             if ($Obj.session_id) { $SessionId = [string]$Obj.session_id }
+            elseif ($Obj.sessionId) { $SessionId = [string]$Obj.sessionId }
             if ($Obj.cwd) { $LrcProject = Split-Path -Leaf ([string]$Obj.cwd) }
         } catch {
             # 畸形 JSON：不是可沉淀的文本，静默退出。
@@ -68,17 +70,30 @@ try {
     }
     if ($SessionId) { $Body['session_id'] = $SessionId }
 
-    $Headers = @{}
-    if ($LrcToken) { $Headers['Authorization'] = "Bearer $LrcToken" }
-
     # PS 5.1 的 ConvertTo-Json 会把中文转成 \uXXXX（合法 JSON）；
     # 必须按 UTF-8 字节发送，否则服务端按默认编码解会乱码。
     $Json = $Body | ConvertTo-Json -Compress
     $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Json)
 
-    Invoke-WebRequest -Uri "$LrcBase/v1/context/absorb" -Method Post `
-        -Headers $Headers -Body $Bytes -ContentType 'application/json; charset=utf-8' `
-        -TimeoutSec 4 -UseBasicParsing | Out-Null
+    # 用 HttpWebRequest 同时设置 Timeout 与 ReadWriteTimeout：PS 5.1 的
+    # Invoke-WebRequest -TimeoutSec 只约束响应头，不约束响应体读取（实测可超过 7 秒）。
+    $Request = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create("$LrcBase/v1/context/absorb")
+    $Request.Method = 'POST'
+    $Request.Timeout = 4000
+    $Request.ReadWriteTimeout = 4000
+    $Request.ServicePoint.Expect100Continue = $false
+    $Request.ContentType = 'application/json; charset=utf-8'
+    if ($LrcToken) { $Request.Headers.Add('Authorization', "Bearer $LrcToken") }
+    $Request.ContentLength = $Bytes.Length
+    $ReqStream = $Request.GetRequestStream()
+    try { $ReqStream.Write($Bytes, 0, $Bytes.Length) } finally { $ReqStream.Close() }
+    $Response = $Request.GetResponse()
+    try {
+        $RespStream = $Response.GetResponseStream()
+        if ($RespStream) { $RespStream.Dispose() }
+    } finally {
+        $Response.Close()
+    }
 
     if ($env:LRC_HOOK_LOG) {
         Add-Content -Path $env:LRC_HOOK_LOG -Value ("{0} stop absorb ok session={1}" -f (Get-Date -Format o), $SessionId)

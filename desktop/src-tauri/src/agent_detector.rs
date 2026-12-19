@@ -628,6 +628,72 @@ const KNOWN_TOOLS: &[KnownTool] = &[
 /// 规则版本号永远与应用版本同步，消除硬编码导致的版本滞后。
 const LRC_RULES_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 通用长会话治理（规则 8，v0.11.10）：所有宿主（含无 Hook 的 MCP 宿主）共享同一段条文。
+///
+/// 与宿主无关的会话交接能力：`session_handoff` 工具 / `lrc handoff` /
+/// `POST /v1/context/handoff` 从本会话 `[LRC]` 结论生成受预算约束的交接卡；
+/// 各宿主的压缩入口、日志事件与错误码差异放到各自的补充规则（如 Trae 的规则 8 补充）。
+const LONG_SESSION_GOVERNANCE_RULE: &str = r#"
+
+---
+
+### 规则 8：长会话治理与会话交接（通用，强制）
+
+本规则适用于所有宿主（含无 Hook 的 Cursor / Codex / DSH / 通用 MCP 宿主）。
+
+1. **压缩前落库**：阶段交付 / 长任务节点、以及提醒用户压缩或上下文接近上限之前，先把当前目标、
+   已定决策、约束、未完成项与下一步写入 `remember`（或在最终回复末尾输出 `[LRC]` 结论块，
+   由 Stop/notify 钩子 `absorb` 自动沉淀）。
+2. **压缩后 / 新会话恢复**：宿主提供 `session_handoff` 工具且能拿到当前会话 ID 时，调用
+   `session_handoff(session_id="<当前会话>", variant="上下文压缩后恢复")` 取回本会话已沉淀结论
+   （带类型标签、去重与字符预算的 `【LRC 交接卡】`）；钩子已注入交接卡时优先使用它；
+   拿不到 session_id（无 Hook 载荷的宿主）或卡片为空时直接回退 `recall` 取回全文，不要编造 session_id。
+   无 MCP 时可用 `lrc handoff --session-id <S>` 或 `POST /v1/context/handoff`；仍为空则回退 `recall`。
+   涉及历史 / 偏好 / 既有决策时不得凭宿主摘要猜，也不要直接 Read/Grep 全库翻找。
+3. **上下文超限 / content is too large 类错误**：先用 `remember` / `[LRC]` 落库当前结论，再新开
+   短上下文会话并用 `recall` / `session_handoff` 恢复；不要在原会话反复重试。
+4. **不夸大**：LRC 不拦截、不替代宿主的压缩动作，也不会改写宿主保存的会话历史；
+   `compress_context` 只生成有损 checkpoint，关键结论仍必须靠 `remember` / `[LRC]` 沉淀与
+   `recall` / `session_handoff` 取回。
+"#;
+
+/// Trae 专属补充（规则 8 补充，v0.11.10 起与通用条文分离）。
+///
+/// 仅在 `tool_id` 为 `trae` / `trae-cn` 时追加：Trae IDE 内置 Agent 的手动压缩入口是
+/// 对话底部上下文使用率（◐ N%）→「上下文使用率」面板的「压缩」按钮（实测点击后 Trae 发出
+/// `/compact` 指令并由 CompactFake 完成压缩）；`/compact` 同时也是 TRAE CLI 命令。
+/// 超窗/长任务中的自动压缩不产生 `/compact` UserPromptSubmit，钩子无法置 pending，
+/// 由 LRC 每轮小预算「交接卡」兜底。LRC 不拦截、不替代它，只负责压缩前落库与压缩后 recall 恢复。
+const TRAE_LONG_SESSION_RULE: &str = r#"
+
+---
+
+### 规则 8 补充：Trae 上下文压缩闭环（Trae 专属，强制）
+
+Trae IDE（内置 Agent）的手动上下文压缩入口是：点击对话底部的上下文使用率（如 `◐ 4%`），在
+「上下文使用率」面板点击「压缩」按钮；上下文超过模型允许窗口时 Trae 也会自动压缩（CompactFake）。
+实测（2026-12-19）：点击「压缩」按钮后，Trae 会发出 `/compact` 指令消息（UserPromptSubmit 钩子看到
+`prompt` 为 `/compact `、无 query 字段），随后执行 CompactFake 完成压缩（约 30~40 秒）。该入口只在
+内置 Agent 会话生效（自定义 agent 不生效）；`/compact` 同时也是 TRAE CLI 的命令。另实测超窗/长任务中的
+自动压缩（如 session 6b1d5850 06:35 的 CompactFake）不产生 `/compact` UserPromptSubmit，钩子无法置
+pending，由 LRC 每轮注入的小预算「交接卡」兜底。
+LRC 不拦截、不替代宿主的压缩动作，`compress_context` 也不会改写 Trae 保存的会话历史。长会话按以下闭环执行：
+
+1. **触发原生压缩**：当 Hook 注入 `【LRC 会话治理】` 提醒、任务切换或上下文接近上限时，提醒用户
+   点击对话底部的上下文使用率（如 `◐ 4%`）→ 在「上下文使用率」面板点击「压缩」按钮（LRC 钩子会
+   识别这条 `/compact` 消息并置待恢复标记）；若面板不可用（非内置 Agent / 非 v3 流程），提醒用户把
+   Trae 自定义模型的「上下文窗口-输入/输出」调小以触发自动压缩，或新开短会话。
+   不要声称 AI 已压缩宿主上下文，不要用 `compress_context` 去压 Trae 历史。
+2. **压缩后恢复**：压缩后钩子会注入 `【LRC 交接卡】`（由本会话已沉淀的 `[LRC]` 结论生成，受字符预算
+   约束并去重）；若没有交接卡或对话是被 Trae 自动压缩的，涉及历史 / 偏好 / 既有决策时仍必须先
+   `recall` 取回全文，不要凭摘要猜，也不要直接 Read/Grep 全库翻找；继续长任务前先把阶段结论写入
+   `[LRC]`/`remember`。
+3. **遇到 Trae `4006`（content is too large）**：先 `remember` / `[LRC]` 落库当前结论，再提醒用户新开
+   短上下文会话并用 `recall` 恢复；若反复 4006，提醒用户把 Trae 自定义模型的「上下文窗口-输入/输出」
+   调小，让 Trae 自带 CompactFake 提前触发（目标为模型真实窗口而非砍掉 1M 容量）；不要在原会话反复重试。
+4. **不夸大**：不得宣称 LRC 已压缩 Trae 对话框历史，不得承诺「永不压缩」或「永不 4006」。
+"#;
+
 /// v0.8.0 "归一"：从规则文件内容中解析版本号
 ///
 /// 查找 `<!-- LRC_RULES_VERSION: x.y.z -->` 标记并提取版本号。
@@ -3206,7 +3272,7 @@ impl AgentDetectorRegistry {
             _ => "# AI Rules — LRC 记忆系统自动配置",
         };
 
-        format!(
+        let mut content = format!(
             r#"{frontmatter}{header}
 <!-- LRC_RULES_BEGIN -->
 <!-- LRC_RULES_VERSION: {LRC_RULES_VERSION} -->
@@ -3362,9 +3428,9 @@ recall(query="<模块名或关键词>", top_k=3)
 - 返回「system 原文 + 摘要 checkpoint + 最近消息」的可回灌 `messages`、摘要 `summary`、
   可再交给 `absorb` 的 `facts` 与统计 `stats`；
 - 没有 MCP 时可用 REST `POST /v1/context/compress` 或 `lrc compress <messages.json|-> --json`；
-- LRC 不拦截、不替换宿主的压缩动作；在 Trae 里也不会用它改写 Trae 自己保存的会话历史，
-  **不能**靠它解除 Trae 的 `4006`（content is too large）；
-- 遇到上下文接近上限或 Trae `4006`：先用 `remember` / `[LRC]` 沉淀结论，再提醒用户新开短上下文会话
+- LRC 不拦截、不替换宿主的压缩动作；也不会改写宿主自己保存的会话历史，
+  **不能**靠它解除宿主的上下文超限错误（content is too large）；
+- 遇到上下文接近上限或宿主超限错误：先用 `remember` / `[LRC]` 沉淀结论，再提醒用户新开短上下文会话
   并用 `recall` 取回；不要声称已经压缩了宿主上下文；
 - 压缩只生成有损 checkpoint，关键结论仍必须靠 `remember` / `[LRC]` 沉淀与 `recall` 取回。
 
@@ -3405,6 +3471,7 @@ recall(query="<模块名或关键词>", top_k=3)
 | `forget` | 删除记忆 | memory_id（记忆 ID） |
 | `list_memories` | 列出记忆库 | 支持分页、过滤、排序 |
 | `compress_context` | 压缩长会话上下文（纯计算，不写库；不改变宿主会话历史） | messages（OpenAI 风格消息数组）、max_chars、keep_recent、keep_system、max_summary_chars、max_recent_message_chars、max_facts |
+| `session_handoff` | 会话交接卡（跨宿主通用：本会话已沉淀结论，带类型/去重/字符预算） | session_id（必填）、variant、max_chars、max_items |
 
 **记忆类型**：
 - `code_context` — 代码位置和结构（如"路由模块位于 routes.rs，核心函数 setup_routes()"）
@@ -3456,7 +3523,19 @@ AI：已记录登录 API 到记忆库
 
 <!-- LRC_RULES_END -->
 "#
-        )
+        );
+        // 规则 8 通用条文对所有宿主注入；Trae 再追加宿主专属补充。
+        // 必须插在 LRC_RULES_END 标记内：merge_rules 只合并标记内模板，
+        // 若追加到标记外，会被当作「标记外用户内容」，同版本比较永远判定需更新并重复追加。
+        if let Some(pos) = content.rfind("<!-- LRC_RULES_END -->") {
+            content.insert_str(pos, LONG_SESSION_GOVERNANCE_RULE);
+        }
+        if matches!(tool_id, "trae" | "trae-cn") {
+            if let Some(pos) = content.rfind("<!-- LRC_RULES_END -->") {
+                content.insert_str(pos, TRAE_LONG_SESSION_RULE);
+            }
+        }
+        content
     }
 
     /// v0.5.6 重构：写入或合并 AI 全局规则文件
@@ -3830,6 +3909,91 @@ mod tests {
                 tool_id
             );
         }
+    }
+
+    /// 通用长会话治理（规则 8）必须对所有宿主生效；Trae 仅额外追加宿主专属补充。
+    #[test]
+    fn test_rules_include_generic_long_session_governance_for_all_hosts() {
+        for tool_id in [
+            "trae-cn",
+            "cursor",
+            "claude-desktop",
+            "cline",
+            "vscode",
+            "codex-cli",
+            "workbuddy",
+            "dsh",
+            "generic",
+        ] {
+            let content = AgentDetectorRegistry::generate_ai_rules_content(tool_id);
+            assert!(
+                content.contains("### 规则 8：长会话治理与会话交接（通用，强制）"),
+                "{} 的规则文件缺少通用规则 8（长会话治理）",
+                tool_id
+            );
+            assert!(
+                content.contains("session_handoff"),
+                "{} 的规则文件未分发 session_handoff 工具",
+                tool_id
+            );
+            assert!(
+                content.contains("交接卡") && content.contains("不拦截"),
+                "{} 的规则文件缺少交接卡或「不替代宿主压缩」边界",
+                tool_id
+            );
+            let tool_table = segment(&content, "### 记忆工具说明", "**记忆类型**")
+                .expect("规则文件缺少『记忆工具说明』段落");
+            assert!(
+                tool_table.contains("session_handoff"),
+                "{} 的『记忆工具说明』表未列 session_handoff",
+                tool_id
+            );
+        }
+    }
+
+    /// Trae 专属补充规则必须保留官方压缩入口、4006 处置与不夸大边界；非 Trae 不得出现。
+    #[test]
+    fn test_trae_rules_include_long_session_governance() {
+        for tool_id in ["trae", "trae-cn"] {
+            let content = AgentDetectorRegistry::generate_ai_rules_content(tool_id);
+            assert!(
+                content.contains("### 规则 8 补充：Trae 上下文压缩闭环（Trae 专属，强制）"),
+                "{} 的规则文件缺少规则 8 Trae 补充",
+                tool_id
+            );
+            assert!(
+                content.contains("CompactFake") && content.contains("「压缩」按钮"),
+                "{} 的规则文件未说明 Trae 官方上下文压缩入口",
+                tool_id
+            );
+            assert!(
+                content.contains("`/compact` 同时也是 TRAE CLI"),
+                "{} 的规则文件缺少 /compact 入口边界说明",
+                tool_id
+            );
+            assert!(
+                content.contains("[LRC]") && content.contains("4006"),
+                "{} 的规则文件缺少压缩前落库或 4006 处置说明",
+                tool_id
+            );
+            assert!(
+                content.contains("不拦截、不替代宿主的压缩动作"),
+                "{} 的规则文件缺少「不替代宿主压缩」的边界说明",
+                tool_id
+            );
+            assert!(
+                content.contains("交接卡") && content.contains("自动压缩"),
+                "{} 的规则文件缺少交接卡与自动压缩兜底说明",
+                tool_id
+            );
+        }
+        let non_trae = AgentDetectorRegistry::generate_ai_rules_content("cursor");
+        assert!(
+            !non_trae.contains("规则 8 补充")
+                && !non_trae.contains("CompactFake")
+                && !non_trae.contains("「压缩」按钮"),
+            "非 Trae 宿主不应追加 Trae 专属规则"
+        );
     }
 
     /// 同版本规则文件内容有增补时必须能触发更新，否则同版本既有用户收不到规则 7。

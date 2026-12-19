@@ -85,3 +85,45 @@
 3. 不要声称已经压缩了 Trae 的上下文，也不要反复重试原会话。
 
 压缩只生成有损 checkpoint，关键结论仍**必须**靠 `mcp_lrc-memory_remember` / `[LRC]` 沉淀与 `mcp_lrc-memory_recall` 取回。
+
+## 七、长会话治理与会话交接（通用，强制）
+
+1. **压缩前落库**：阶段交付 / 长任务节点以及提醒用户压缩或上下文接近上限之前，先把当前目标、
+   已定决策、约束、未完成项与下一步写入 `mcp_lrc-memory_remember`（或在最终回复末尾输出 `[LRC]` 结论块，
+   由 Stop 钩子 `absorb` 自动沉淀）。
+2. **压缩后 / 新会话恢复**：优先使用钩子注入的 `【LRC 交接卡】`；无交接卡或为空时，能拿到当前会话 ID 就调用
+   `mcp_lrc-memory_session_handoff(session_id="<当前会话>", variant="上下文压缩后恢复")`（或
+   `POST /v1/context/handoff` / `lrc handoff --session-id <S>`）取回本会话已沉淀结论；拿不到 session_id
+   或仍为空则直接回退 `mcp_lrc-memory_recall`，不要编造 session_id。涉及历史、偏好、既有决策时先取回全文再继续，不得凭宿主摘要猜。
+3. **上下文超限 / content is too large 类错误**：先用 `mcp_lrc-memory_remember` / `[LRC]` 落库当前结论，再新开
+   短上下文会话并用 `mcp_lrc-memory_recall` / `mcp_lrc-memory_session_handoff` 恢复；不要在原会话反复重试。
+4. **不夸大**：LRC 不拦截、不替代宿主的压缩动作，也不会改写宿主保存的会话历史；`mcp_lrc-memory_compress_context`
+   只生成有损 checkpoint，关键结论仍必须靠 `mcp_lrc-memory_remember` / `[LRC]` 沉淀与 `mcp_lrc-memory_recall` / `mcp_lrc-memory_session_handoff` 取回。
+
+## 八、Trae 专属补充：上下文压缩闭环（强制）
+
+Trae IDE（内置 Agent）的手动上下文压缩入口是：点击对话底部的上下文使用率（如 `◐ 4%`），在
+「上下文使用率」面板点击「压缩」按钮；上下文超过模型允许窗口时 Trae 也会自动压缩（CompactFake）。
+实测（2026-12-19）：点击「压缩」按钮后 Trae 会发出 `/compact` 指令消息（UserPromptSubmit 钩子看到
+`prompt` 为 `/compact `、无 query 字段），随后执行 CompactFake 完成压缩（约 30~40 秒）。该入口只在
+内置 Agent 会话生效（自定义 agent 不生效）；`/compact` 同时也是 TRAE CLI 的命令。
+另实测：超窗/长任务中的自动压缩（session 6b1d5850 06:35:01 的 CompactFake）不产生 `/compact`
+UserPromptSubmit，钩子无法置 pending；由每轮小预算「交接卡」+ 规则 8 兜底。
+LRC 不拦截、不替代宿主的压缩动作，`mcp_lrc-memory_compress_context` 也不会改写 Trae 保存的会话历史。
+长会话必须按以下闭环执行：
+
+1. **压缩前落库**：阶段交付/长任务节点以及提醒用户压缩之前，先把当前目标、已定决策、约束、
+   未完成项与下一步写入 `mcp_lrc-memory_remember`（或在最终回复末尾输出 `[LRC]` 结论块，由 Stop 钩子 `absorb`）。
+2. **触发原生压缩**：当 Hook 注入 `【LRC 会话治理】` 提醒、任务切换或上下文接近上限时，提醒用户
+   点击对话底部的上下文使用率（如 `◐ 4%`）→ 在「上下文使用率」面板点击「压缩」按钮（LRC 钩子会
+   识别这条 `/compact` 消息并置待恢复标记）；若面板不可用（非内置 Agent / 非 v3 流程），提醒用户把
+   Trae 自定义模型的「上下文窗口-输入/输出」调小以触发自动压缩，或新开短上下文会话。
+   不要声称 AI 已压缩宿主上下文，不要用 `mcp_lrc-memory_compress_context` 去压 Trae 历史。
+3. **压缩后恢复**：压缩后钩子下一轮优先注入 `【LRC 交接卡】`（从本会话已沉淀的 `[LRC]` 结论生成，
+   受字符预算约束并去重）；若没有交接卡、或对话是被 Trae 自动压缩的，摘要仍可能丢失具体数字、否决理由
+   与旧代码位置：涉及历史、偏好、既有决策时，先 `mcp_lrc-memory_recall` 取回再继续，不要凭摘要猜，
+   也不要直接 Read/Grep 全库翻找；继续长任务前先把阶段结论写入 `[LRC]`/`remember`。
+4. **遇到 Trae `4006`（content is too large）**：先 `mcp_lrc-memory_remember` / `[LRC]` 落库当前结论，再提醒用户
+   新开短上下文会话并用 `mcp_lrc-memory_recall` 恢复；若反复 4006，提醒用户把 Trae 自定义模型的
+   「上下文窗口-输入/输出」调小，让 Trae 自带 CompactFake 提前触发；不要在原会话反复重试。
+5. **不夸大**：不得宣称 LRC 已压缩 Trae 对话框历史，不得承诺「永不压缩」或「永不 4006」。

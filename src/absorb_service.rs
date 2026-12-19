@@ -141,6 +141,14 @@ pub async fn absorb(
     }
 
     // 隐私 scope：本地可信域无 scope 也放行；多租户域必须显式。
+    // 先 trim 再解析 scope 与写入 event_id，避免带首尾空白的 session_id 导致
+    // handoff 的 `event_id == "session:<sid>"` 精确匹配失效。
+    let session_id = session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let user_id = user_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let scope = crate::privacy::resolve(trust_mode, user_id.as_deref(), session_id.as_deref())
         .map_err(AbsorbError::ScopeRequired)?;
     let privacy_level = scope
@@ -158,8 +166,6 @@ pub async fn absorb(
     let absorb_privacy: Option<crate::memory_store::PrivacyScope> =
         scope.clone().or(Some((PrivacyLevel::User, None, None)));
 
-    let session_id = session_id.filter(|s| !s.trim().is_empty());
-    let user_id = user_id.filter(|s| !s.trim().is_empty());
     let host = host.unwrap_or_else(|| "generic".to_string());
     let source_override = source;
     let has_items = !items.is_empty();

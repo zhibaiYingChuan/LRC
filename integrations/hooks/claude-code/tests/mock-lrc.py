@@ -57,22 +57,80 @@ class Handler(BaseHTTPRequestHandler):
         record({"method": "POST", "path": self.path, "body": payload})
 
         if self.path == "/v1/context/distill":
-            if MODE == "distill":
+            if MODE == "empty":
+                self._send(200, {"items": [], "count": 0, "index_line": ""})
+            elif MODE == "distill":
                 self._send(200, {
-                    "items": [{
-                        "content": "[决策] 用 pnpm 替代 npm",
-                        "memory_type": "decision",
-                        "tags": ["decision", "distilled"],
-                        "importance": 7,
-                        "source_turns": [0, 0],
-                    }],
-                    "count": 1,
-                    "index_line": "前序对话已提炼 1 条至 LRC（项目：demo）",
+                    "items": [
+                        {
+                            "content": "[决策] 用 pnpm 替代 npm",
+                            "memory_type": "decision",
+                            "tags": ["decision", "distilled"],
+                            "importance": 7,
+                            "source_turns": [0, 0],
+                        },
+                        {
+                            "content": "[约束] 不要提交 secrets",
+                            "memory_type": "preference",
+                            "tags": ["constraint", "distilled"],
+                            "importance": 7,
+                            "source_turns": [0, 0],
+                        },
+                        {
+                            "content": "[结论] 健康评分修复在 3ae886a",
+                            "memory_type": "fact",
+                            "tags": ["conclusion", "distilled"],
+                            "importance": 7,
+                            "source_turns": [0, 0],
+                        },
+                    ],
+                    "count": 3,
+                    "index_line": "前序对话已提炼 3 条至 LRC（项目：demo）",
                 })
             else:
                 self._send(404, {"error": "not_implemented"})
+        elif self.path == "/v1/context/absorb":
+            if os.environ.get("MOCK_ABSORB_404") == "1":
+                self._send(404, {"error": "not_found"})
+            else:
+                items = payload.get("items") or []
+                written = len(items) if items else 1
+                self._send(200, {
+                    "ok": True,
+                    "written": written,
+                    "candidates": written,
+                    "skipped": 0,
+                    "failed": 0,
+                    "source": "model_declared",
+                    "host": payload.get("host") or "generic",
+                    "items": [],
+                    "dropped": [],
+                })
+        elif self.path == "/v1/context/handoff":
+            sid = payload.get("session_id") or ""
+            variant = payload.get("variant") or "会话交接"
+            if sid == "sess-empty":
+                self._send(200, {
+                    "session_id": sid, "variant": variant, "text": "",
+                    "count": 0, "truncated": False, "items": [],
+                })
+            else:
+                self._send(200, {
+                    "session_id": sid,
+                    "variant": variant,
+                    "text": (
+                        f"【LRC 交接卡 · {variant} · 本会话结论 1 条】\n"
+                        "- [决策] 用 pnpm 替代 npm\n"
+                        "—— 以上为本会话已沉淀结论；丢失细节先 recall，继续前先写 [LRC]/remember。"
+                    ),
+                    "count": 1,
+                    "truncated": False,
+                    "items": [{"label": "决策", "content": "用 pnpm 替代 npm",
+                               "memory_type": "decision"}],
+                })
         elif self.path == "/v1/context/migrate":
-            self._send(200, {"written": 1, "merged": 0, "failed": 0,
+            items = payload.get("items") or []
+            self._send(200, {"written": len(items) if items else 1, "merged": 0, "failed": 0,
                              "remaining": 0, "truncated": False})
         elif self.path == "/v1/memories/remember":
             self._send(200, {"success": True, "memory_id": "mock-id"})

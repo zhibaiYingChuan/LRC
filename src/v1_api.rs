@@ -2742,6 +2742,30 @@ fn absorb_error_response(
     }
 }
 
+/// 把会话交接卡核心的错误映射为 REST 错误响应（v0.11.10）。
+fn handoff_error_response(
+    error: crate::context_handoff::HandoffError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use crate::context_handoff::HandoffError;
+    match error {
+        HandoffError::InvalidInput(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_input",
+                "message": message
+            })),
+        ),
+        HandoffError::ScopeRequired(_) => scope_required_error(),
+        HandoffError::Internal(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "handoff_failed",
+                "message": message
+            })),
+        ),
+    }
+}
+
 /// v1 REST 路由的**请求体上限**（v0.9.11 / CR-32：把隐式契约变显式）。
 ///
 /// ## 为什么必须显式声明
@@ -9000,7 +9024,7 @@ pub fn build_v1_router_with_trust(
         //   - 自动摘要永不用 Global；有 session 用 Session，否则 User；
         //   - 跨轮去重阈值 0.85（高于默认 0.5），不吞并用户显式写入的记忆；
         //   - 删除语义守卫命中时整轮跳过，绝不复活已删除内容。
-                .route("/context/absorb", post({
+        .route("/context/absorb", post({
             let store = context_store.clone();
             move |Json(req): Json<ContextAbsorbRequest>| {
                 let store = store.clone();
@@ -9014,6 +9038,58 @@ pub fn build_v1_router_with_trust(
                         serde_json::to_value(outcome)
                             .unwrap_or_else(|_| serde_json::json!({ "ok": false })),
                     ))
+                }
+            }
+        }))
+        // POST /v1/context/handoff — 跨宿主会话交接卡（v0.11.10）
+        //
+        // 与 absorb 配对：absorb 每轮写本会话结论，handoff 在上下文压缩/新会话时
+        // 按预算把结论取回。宿主无关实现收敛在 `context_handoff`，本路由只做 HTTP 适配。
+        .route("/context/handoff", post({
+            let store = context_store.clone();
+            move |payload: Result<
+                Json<crate::context_handoff::HandoffRequest>,
+                JsonRejection,
+            >| {
+                let store = store.clone();
+                async move {
+                    let req = match payload {
+                        Ok(Json(req)) => req,
+                        Err(rejection) => {
+                            let status = match rejection.status() {
+                                StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                                    StatusCode::UNSUPPORTED_MEDIA_TYPE
+                                }
+                                _ => StatusCode::BAD_REQUEST,
+                            };
+                            let error = match status {
+                                StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+                                _ => "invalid_input",
+                            };
+                            return Err((
+                                status,
+                                Json(serde_json::json!({
+                                    "error": error,
+                                    "message": format!("请求体不合法: {rejection}")
+                                })),
+                            ));
+                        }
+                    };
+                    let card = crate::context_handoff::get_session_handoff(store, trust_mode, req)
+                        .await
+                        .map_err(handoff_error_response)?;
+                    let value = serde_json::to_value(card).map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "error": "handoff_failed",
+                                "message": format!("交接卡序列化失败: {e}")
+                            })),
+                        )
+                    })?;
+                    Ok::<_, (StatusCode, Json<serde_json::Value>)>(Json(value))
                 }
             }
         }))

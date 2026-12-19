@@ -297,6 +297,726 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// 启动本机临时 mock LRC（127.0.0.1 随机端口）：
+    /// `/v1/context/handoff` 校验请求契约（session_id / variant / max_chars / max_items 均存在），
+    /// 合法时把 `__SESSION__` / `__VARIANT__` / `__FOOTER__` 替换为请求值；
+    /// 其余（含 `/v1/memories/recent`）返回 recent_body。捕获全部原始请求供断言。
+    /// 仅用于隔离测试，不触碰用户真实 LRC 或 3099/3111 端口。
+    fn start_mock_lrc(
+        handoff_body: &str,
+        recent_body: &str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::Write as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定 mock LRC 端口");
+        let port = listener.local_addr().expect("读取 mock 端口").port();
+        let handoff = handoff_body.to_string();
+        let recent = recent_body.to_string();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requests_for_thread = std::sync::Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..32 {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let mut buf: Vec<u8> = Vec::new();
+                let mut sent_continue = false;
+                loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head_end = pos + 4;
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let lower_head = head.to_ascii_lowercase();
+                        if !sent_continue && lower_head.contains("expect: 100-continue") {
+                            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                            let _ = stream.flush();
+                            sent_continue = true;
+                        }
+                        let content_len = head
+                            .lines()
+                            .find_map(|line| {
+                                let lower = line.to_ascii_lowercase();
+                                lower
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + content_len {
+                            break;
+                        }
+                    }
+                    let mut chunk = [0u8; 4096];
+                    match std::io::Read::read(&mut stream, &mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&buf).to_string();
+                requests_for_thread
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(raw_req.clone());
+                let req_line = raw_req.lines().next().unwrap_or("");
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let req_body = raw_req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let mut handoff_resp = handoff.clone();
+                let mut valid_handoff_request = true;
+                if path.starts_with("/v1/context/handoff") {
+                    let parsed: Value = serde_json::from_str(req_body).unwrap_or(Value::Null);
+                    let sid = parsed
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let variant = parsed
+                        .get("variant")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let max_chars = parsed.get("max_chars").and_then(|v| v.as_u64());
+                    let max_items = parsed.get("max_items").and_then(|v| v.as_u64());
+                    if sid.is_empty()
+                        || variant.is_empty()
+                        || max_chars.is_none()
+                        || max_items.is_none()
+                    {
+                        valid_handoff_request = false;
+                    } else {
+                        let footer = if variant.contains("自动压缩") {
+                            "—— 若本轮对话已被自动压缩，以上为已沉淀结论；丢失细节先 recall。"
+                        } else {
+                            "—— 以上为本会话已沉淀结论；丢失细节先 recall，继续前先写 [LRC]/remember。"
+                        };
+                        handoff_resp = handoff_resp
+                            .replace("__SESSION__", sid)
+                            .replace("__VARIANT__", variant)
+                            .replace("__FOOTER__", footer);
+                    }
+                }
+                let body: &str = if path.starts_with("/v1/context/handoff") {
+                    if valid_handoff_request {
+                        handoff_resp.as_str()
+                    } else {
+                        r#"{"text":"","count":0,"truncated":false}"#
+                    }
+                } else {
+                    recent.as_str()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), requests, handle)
+    }
+
+    /// mock 交接卡响应模板：服务端过滤/去重/预算逻辑由 Rust 单测覆盖，
+    /// 这里只验证 Trae 钩子把请求参数传对并把返回 text 原样注入。
+    const MOCK_HANDOFF_BODY: &str = r#"{
+      "session_id": "__SESSION__",
+      "variant": "__VARIANT__",
+      "text": "【LRC 交接卡 · __VARIANT__ · 本会话结论 3 条】\n- [决策] 采用 RwLock 读并发优先\n- [约束] 不要提交 secrets\n- [结论] 健康评分修复在 3ae886a\n__FOOTER__",
+      "count": 3,
+      "truncated": false,
+      "items": []
+    }"#;
+
+    const MOCK_EMPTY_HANDOFF_BODY: &str = r#"{
+      "session_id": "__SESSION__",
+      "variant": "__VARIANT__",
+      "text": "",
+      "count": 0,
+      "truncated": false,
+      "items": []
+    }"#;
+
+    const MOCK_RECENT_BODY: &str = r#"{
+      "memories": [
+        {"id":"r1","memory_type":"fact","content_preview":"重复的记忆摘要"},
+        {"id":"r2","memory_type":"fact","content_preview":"重复的记忆摘要"},
+        {"id":"r3","memory_type":"decision","content_preview":"唯一的决策摘要甲"},
+        {"id":"r4","memory_type":"preference","content_preview":"偏好摘要乙"},
+        {"id":"r5","memory_type":"fact","content_preview":"事实摘要丙"},
+        {"id":"r6","memory_type":"code_context","content_preview":"代码位置丁"},
+        {"id":"r7","memory_type":"fact","content_preview":"事实摘要戊"},
+        {"id":"r8","memory_type":"preference","content_preview":"偏好摘要己"},
+        {"id":"r9","memory_type":"fact","content_preview":"事实摘要庚"},
+        {"id":"r10","memory_type":"fact","content_preview":"事实摘要辛"},
+        {"id":"r11","memory_type":"fact","content_preview":"事实摘要壬"},
+        {"id":"r12","memory_type":"fact","content_preview":"事实摘要癸"},
+        {"id":"r13","memory_type":"fact","content_preview":"补充事实摘要子用于预算测试"},
+        {"id":"r14","memory_type":"fact","content_preview":"补充事实摘要丑用于预算测试"},
+        {"id":"r15","memory_type":"fact","content_preview":"补充事实摘要寅用于预算测试"},
+        {"id":"r16","memory_type":"fact","content_preview":"补充事实摘要卯用于预算测试"},
+        {"id":"r17","memory_type":"fact","content_preview":"补充事实摘要辰用于预算测试"},
+        {"id":"r18","memory_type":"fact","content_preview":"补充事实摘要巳用于预算测试"}
+      ],
+      "total": 18
+    }"#;
+
+    #[test]
+    fn embedded_user_prompt_submit_contains_long_session_governance() {
+        assert!(
+            USER_PROMPT_SUBMIT.contains("LRC_GOVERNANCE_TURNS"),
+            "模板缺少长会话治理轮次开关"
+        );
+        assert!(
+            USER_PROMPT_SUBMIT.contains("pending_after_compact"),
+            "模板缺少上下文压缩后的恢复状态"
+        );
+        assert!(
+            USER_PROMPT_SUBMIT.contains("上下文压缩后恢复"),
+            "模板缺少压缩后恢复提示"
+        );
+        assert!(
+            USER_PROMPT_SUBMIT.contains("「压缩」按钮") && USER_PROMPT_SUBMIT.contains("TRAE CLI"),
+            "模板缺少 Trae 官方压缩入口 / CLI 边界说明"
+        );
+        assert!(
+            USER_PROMPT_SUBMIT.contains("compress_context 不会压缩 Trae 对话框历史"),
+            "模板缺少 compress_context 边界说明"
+        );
+        assert!(
+            USER_PROMPT_SUBMIT.contains("LRC_INJECT_MAX_CHARS")
+                && USER_PROMPT_SUBMIT.contains("LRC_HANDOFF_MAX_CHARS")
+                && USER_PROMPT_SUBMIT.contains("LRC_HANDOFF_FALLBACK"),
+            "模板缺少注入预算 / 交接卡开关"
+        );
+        assert!(
+            USER_PROMPT_SUBMIT.contains("交接卡") && USER_PROMPT_SUBMIT.contains("自动压缩兜底"),
+            "模板缺少结构化交接卡与自动压缩兜底"
+        );
+        assert!(
+            USER_PROMPT_SUBMIT.contains("/v1/context/handoff"),
+            "模板应走统一 /v1/context/handoff 交接卡接口"
+        );
+        assert!(
+            SESSION_START.contains("LRC_INJECT_MAX_CHARS")
+                && SESSION_START.contains("去重"),
+            "SessionStart 模板缺少注入预算 / 去重"
+        );
+    }
+
+    /// 行为级回归：上下文压缩前后状态机（周期提醒、IDE 压缩按钮发出的 `/compact ` 载荷静默 + 置 pending、
+    /// 下一条强制恢复、自定义 agent 的 /compact 不置 pending、结构化 slash_command compact 兼容）。
+    /// 使用隔离的 TEMP 与不监听端口 39999，不触碰用户本地 LRC 数据或保留端口。
+    #[test]
+    fn user_prompt_submit_governance_state_machine_works() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let home = temp_home("governance-behavior");
+        let script = home.join("lrc-user-prompt-submit.ps1");
+        write_ps1(&script, USER_PROMPT_SUBMIT).expect("写入钩子模板");
+
+        let run = |payload: &str| -> String {
+            let mut child = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script.to_str().expect("脚本路径"),
+                ])
+                .env("TEMP", &home)
+                .env("TMP", &home)
+                .env("LRC_BASE", "http://127.0.0.1:39999")
+                .env("LRC_PROJECT", "govtest")
+                .env("LRC_ALWAYS_REMIND", "1")
+                .env("LRC_GOVERNANCE_TURNS", "2")
+                .env_remove("LRC_PROMPT")
+                .env_remove("LRC_TOKEN")
+                .env_remove("LRC_HOOK_LOG")
+                .env_remove("TRAE_PROJECT_DIR")
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("启动 powershell");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(payload.as_bytes())
+                .expect("写 stdin");
+            let out = child.wait_with_output().expect("等待钩子退出");
+            assert!(
+                out.status.success(),
+                "钩子应始终 exit 0: status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let sid = "rust-governance-behavior";
+        let p1 = format!(r#"{{"prompt":"normal task","session_id":"{sid}"}}"#);
+        let out1 = run(&p1);
+        assert!(
+            out1.contains("先 recall") && !out1.contains("【LRC 会话治理】"),
+            "第 1 轮不应触发治理提醒: {out1}"
+        );
+
+        let out2 = run(&p1);
+        assert!(
+            out2.contains("【LRC 会话治理】") && out2.contains("2 轮"),
+            "第 2 轮应触发治理提醒: {out2}"
+        );
+        assert!(
+            out2.contains("「压缩」按钮") && out2.contains("TRAE CLI"),
+            "治理提醒应指向官方上下文使用率「压缩」按钮并说明 /compact 的入口边界: {out2}"
+        );
+
+        let compact = format!(
+            r#"{{"session_id":"{sid}","query":[{{"type":"slash_command","data":{{"id":"compact","command":"compact","command_type":"action"}}}}]}}"#
+        );
+        let out_compact = run(&compact);
+        assert!(
+            out_compact.trim().is_empty(),
+            "结构化 slash_command compact query 应静默只记状态: {out_compact:?}"
+        );
+
+        let cont = format!(r#"{{"prompt":"continue","session_id":"{sid}"}}"#);
+        let out3 = run(&cont);
+        assert!(
+            out3.contains("上下文压缩后恢复"),
+            "压缩后第一条正常 prompt 应输出恢复提示: {out3}"
+        );
+        let out4 = run(&cont);
+        assert!(
+            !out4.contains("上下文压缩后恢复") && out4.contains("先 recall"),
+            "恢复提示只能消费一次，后续回到常规提醒: {out4}"
+        );
+
+        // 实测（2026-12-19）：IDE「压缩」按钮发出的 UserPromptSubmit 载荷是 prompt="/compact "（尾随空格、
+        // 无 query 字段）+ agent_type=solo_agent，随后执行 CompactFake；钩子应静默置 pending。
+        let sid_text = "rust-governance-text";
+        let text_compact = format!(
+            r#"{{"prompt":"/compact ","session_id":"{sid_text}","agent_type":"solo_agent"}}"#
+        );
+        let out_text = run(&text_compact);
+        assert!(
+            out_text.trim().is_empty(),
+            "内置 Agent 的 /compact 压缩消息应静默只记状态: {out_text:?}"
+        );
+        let out_after_text = run(&format!(
+            r#"{{"prompt":"continue","session_id":"{sid_text}","agent_type":"solo_agent"}}"#
+        ));
+        assert!(
+            out_after_text.contains("上下文压缩后恢复"),
+            "压缩按钮 /compact 消息后下一轮应输出恢复提示: {out_after_text}"
+        );
+
+        // 自定义 agent 不支持 IDE 手动压缩：/compact 不置 pending，仍按普通提醒处理。
+        let sid_custom = "rust-governance-custom";
+        let custom_compact = format!(
+            r#"{{"prompt":"/compact ","session_id":"{sid_custom}","agent_type":"custom"}}"#
+        );
+        let out_custom = run(&custom_compact);
+        assert!(
+            !out_custom.trim().is_empty() && out_custom.contains("先 recall"),
+            "自定义 agent 的 /compact 不应被当作压缩消息: {out_custom:?}"
+        );
+        let out_after_custom = run(&format!(
+            r#"{{"prompt":"continue","session_id":"{sid_custom}","agent_type":"custom"}}"#
+        ));
+        assert!(
+            !out_after_custom.contains("上下文压缩后恢复"),
+            "自定义 agent 的 /compact 不应产生压缩后恢复提示: {out_after_custom}"
+        );
+
+        // 自定义 agent 的结构化 slash_command compact query 同样不置 pending（统一内置 Agent 门禁）。
+        let sid_custom_q = "rust-governance-custom-query";
+        let custom_query = format!(
+            r#"{{"session_id":"{sid_custom_q}","agent_type":"custom","query":[{{"type":"slash_command","data":{{"id":"compact","command":"compact","command_type":"action"}}}}]}}"#
+        );
+        let out_custom_q = run(&custom_query);
+        assert!(
+            out_custom_q.contains("先 recall") && !out_custom_q.contains("上下文压缩后恢复"),
+            "自定义 agent 的结构化 compact query 不应静默置 pending: {out_custom_q:?}"
+        );
+        let out_after_custom_q = run(&format!(
+            r#"{{"prompt":"continue","session_id":"{sid_custom_q}","agent_type":"custom"}}"#
+        ));
+        assert!(
+            !out_after_custom_q.contains("上下文压缩后恢复"),
+            "自定义 agent 的结构化 query 不应产生压缩后恢复提示: {out_after_custom_q}"
+        );
+
+        // agent_type 缺省（未提供）时按内置 Agent 处理：/compact 文本仍应置 pending 并可恢复。
+        let sid_default = "rust-governance-default-agent";
+        let default_compact = format!(r#"{{"prompt":"/compact ","session_id":"{sid_default}"}}"#);
+        let out_default = run(&default_compact);
+        assert!(
+            out_default.trim().is_empty(),
+            "agent_type 缺省的 /compact 应静默置 pending: {out_default:?}"
+        );
+        let out_after_default = run(&format!(
+            r#"{{"prompt":"continue","session_id":"{sid_default}"}}"#
+        ));
+        assert!(
+            out_after_default.contains("上下文压缩后恢复"),
+            "agent_type 缺省的 /compact 后下一轮应恢复: {out_after_default}"
+        );
+
+        // action slash_command 兜底（无顶层 query 字段、仅原始 JSON 带 action + compact）。
+        let sid3 = "rust-governance-fallback";
+        let fallback = format!(
+            r#"{{"session_id":"{sid3}","type":"slash_command","data":{{"id":"compact","command":"compact","command_type":"action"}}}}"#
+        );
+        let out_fallback = run(&fallback);
+        assert!(
+            out_fallback.trim().is_empty(),
+            "slash_command compact action 兜底应静默: {out_fallback:?}"
+        );
+        let cont3 = format!(r#"{{"prompt":"continue","session_id":"{sid3}"}}"#);
+        let out6 = run(&cont3);
+        assert!(
+            out6.contains("上下文压缩后恢复"),
+            "slash_command compact action 后下一轮应恢复: {out6}"
+        );
+
+        // query 数组结构（prompt 为空）也应识别并静默置 pending。
+        let sid2 = "rust-governance-slash";
+        let slash = format!(
+            r#"{{"prompt":"","session_id":"{sid2}","query":[{{"type":"slash_command","data":{{"command":"compact"}}}}]}}"#
+        );
+        let out_slash = run(&slash);
+        assert!(
+            out_slash.trim().is_empty(),
+            "query slash_command compact 应静默: {out_slash:?}"
+        );
+        let cont2 = format!(r#"{{"prompt":"continue","session_id":"{sid2}"}}"#);
+        let out5 = run(&cont2);
+        assert!(
+            out5.contains("上下文压缩后恢复"),
+            "slash_command compact 后下一轮应恢复: {out5}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 行为级回归：Trae 钩子走统一 `/v1/context/handoff` 接口（传 session_id/variant/max_chars/max_items）、
+    /// 压缩后恢复替代全局索引、正常轮次自动压缩兜底卡、LRC_HANDOFF_FALLBACK=0 关闭。
+    /// 服务端过滤/去重/预算逻辑由 `context_handoff` 与 `/v1/context/handoff` 的 Rust 单测覆盖。
+    #[test]
+    fn user_prompt_submit_handoff_card_budget_and_fallback_works() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let home = temp_home("handoff-card");
+        let script = home.join("lrc-user-prompt-submit.ps1");
+        write_ps1(&script, USER_PROMPT_SUBMIT).expect("写入钩子模板");
+        let (base, requests, _mock) = start_mock_lrc(MOCK_HANDOFF_BODY, MOCK_RECENT_BODY);
+
+        let run = |payload: &str, max_handoff: &str, fallback: &str| -> String {
+            let mut child = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script.to_str().expect("脚本路径"),
+                ])
+                .env("TEMP", &home)
+                .env("TMP", &home)
+                .env("LRC_BASE", &base)
+                .env("LRC_PROJECT", "govtest")
+                .env("LRC_ALWAYS_REMIND", "1")
+                .env("LRC_GOVERNANCE_TURNS", "2")
+                .env("LRC_INJECT_MAX_CHARS", "300")
+                .env("LRC_HANDOFF_MAX_CHARS", max_handoff)
+                .env("LRC_HANDOFF_FALLBACK", fallback)
+                .env_remove("LRC_PROMPT")
+                .env_remove("LRC_TOKEN")
+                .env_remove("LRC_HOOK_LOG")
+                .env_remove("TRAE_PROJECT_DIR")
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("启动 powershell");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(payload.as_bytes())
+                .expect("写 stdin");
+            let out = child.wait_with_output().expect("等待钩子退出");
+            assert!(
+                out.status.success(),
+                "钩子应始终 exit 0: status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // 1) 压缩后恢复：交接卡替代全局索引，去重且受预算限制。
+        let sid = "rust-handoff-post-compact";
+        let compact = format!(
+            r#"{{"prompt":"/compact ","session_id":"{sid}","agent_type":"solo_agent"}}"#
+        );
+        assert!(
+            run(&compact, "300", "1").trim().is_empty(),
+            "压缩消息应静默只记状态"
+        );
+        let out = run(
+            &format!(r#"{{"prompt":"continue","session_id":"{sid}","agent_type":"solo_agent"}}"#),
+            "300",
+            "1",
+        );
+        assert!(
+            out.contains("【LRC 交接卡 · 上下文压缩后恢复 · 本会话结论"),
+            "压缩后应输出结构化交接卡: {out}"
+        );
+        assert!(
+            out.contains("[决策] 采用 RwLock 读并发优先")
+                && out.contains("[约束] 不要提交 secrets")
+                && out.contains("[结论] 健康评分修复在 3ae886a"),
+            "交接卡应带类型标签并保留最新结论: {out}"
+        );
+        assert!(
+            out.contains("以上为本会话已沉淀结论"),
+            "恢复卡应带恢复脚注: {out}"
+        );
+        assert!(
+            !out.contains("【LRC 记忆索引"),
+            "有交接卡时不应再注入全局索引: {out}"
+        );
+        {
+            let reqs = requests.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                reqs.iter().any(|r| r.starts_with("POST /v1/context/handoff ")
+                    && r.contains("\"session_id\":\"rust-handoff-post-compact\"")
+                    && r.contains("\"variant\":\"上下文压缩后恢复\"")
+                    && r.contains("\"max_chars\":300")
+                    && r.contains("\"max_items\":12")),
+                "交接卡请求应符合 /v1/context/handoff 契约（session_id/variant/max_chars/max_items）: {reqs:?}"
+            );
+        }
+
+        // 2) 正常轮次兜底卡：turn=1 不注入，turn=2 注入；LRC_HANDOFF_FALLBACK=0 关闭。
+        let sid2 = "rust-handoff-fallback";
+        let normal1 = format!(
+            r#"{{"prompt":"normal task","session_id":"{sid2}","agent_type":"solo_agent"}}"#
+        );
+        let out1 = run(&normal1, "300", "1");
+        assert!(
+            !out1.contains("【LRC 交接卡"),
+            "第 1 轮不应注入自动压缩兜底卡: {out1}"
+        );
+        let out2 = run(&normal1, "300", "1");
+        assert!(
+            out2.contains("【LRC 交接卡 · 自动压缩兜底 · 本会话结论"),
+            "第 2 轮应注入自动压缩兜底卡: {out2}"
+        );
+        assert!(
+            out2.contains("若本轮对话已被自动压缩"),
+            "兜底卡应说明自动压缩场景: {out2}"
+        );
+        assert!(
+            out2.contains("【LRC 会话治理】"),
+            "第 2 轮应仍注入周期提醒: {out2}"
+        );
+        {
+            let reqs = requests.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                reqs.iter().any(|r| r.starts_with("POST /v1/context/handoff ")
+                    && r.contains("\"session_id\":\"rust-handoff-fallback\"")
+                    && r.contains("\"variant\":\"自动压缩兜底\"")
+                    && r.contains("\"max_chars\":300")
+                    && r.contains("\"max_items\":6")),
+                "兜底卡请求应带 variant=自动压缩兜底、max_chars=300、max_items=6: {reqs:?}"
+            );
+        }
+
+        let sid_off = "rust-handoff-fallback-off";
+        let off_payload = format!(
+            r#"{{"prompt":"normal task","session_id":"{sid_off}","agent_type":"solo_agent"}}"#
+        );
+        let _ = run(&off_payload, "300", "0");
+        let out_off = run(&off_payload, "300", "0");
+        assert!(
+            !out_off.contains("【LRC 交接卡"),
+            "LRC_HANDOFF_FALLBACK=0 应关闭兜底卡: {out_off}"
+        );
+        assert!(
+            out_off.contains("【LRC 会话治理】"),
+            "关闭兜底卡不应影响周期提醒: {out_off}"
+        );
+
+        // 3) 关键词召回：全局索引去重 + 受 LRC_INJECT_MAX_CHARS 预算限制 + 截断提示。
+        let sid_index = "rust-handoff-index-budget";
+        let index_payload = format!(
+            r#"{{"prompt":"上次的决定是什么","session_id":"{sid_index}","agent_type":"solo_agent"}}"#
+        );
+        let out_index = run(&index_payload, "300", "0");
+        let index_block = out_index
+            .split("【LRC 强制】")
+            .next()
+            .unwrap_or("")
+            .trim();
+        assert!(
+            index_block.starts_with("【LRC 记忆索引 · 项目 govtest"),
+            "应输出记忆索引块: {out_index}"
+        );
+        assert_eq!(
+            out_index.matches("重复的记忆摘要").count(),
+            1,
+            "记忆索引应去重: {out_index}"
+        );
+        assert!(
+            index_block.contains("已按注入预算截断"),
+            "索引超预算时应标注截断: {index_block}"
+        );
+        let index_len = index_block.chars().filter(|c| *c != '\r').count();
+        assert!(
+            index_len <= 300,
+            "索引块应受 LRC_INJECT_MAX_CHARS 限制: len={index_len} block={index_block}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 行为级回归：压缩后交接卡为空（无会话记忆/服务返回空）时回退全局索引 + 通用恢复提示。
+    #[test]
+    fn user_prompt_submit_handoff_empty_falls_back_to_index() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let home = temp_home("handoff-empty");
+        let script = home.join("lrc-user-prompt-submit.ps1");
+        write_ps1(&script, USER_PROMPT_SUBMIT).expect("写入钩子模板");
+        let (base, requests, _mock) = start_mock_lrc(MOCK_EMPTY_HANDOFF_BODY, MOCK_RECENT_BODY);
+
+        let run = |payload: &str| -> String {
+            let mut child = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script.to_str().expect("脚本路径"),
+                ])
+                .env("TEMP", &home)
+                .env("TMP", &home)
+                .env("LRC_BASE", &base)
+                .env("LRC_PROJECT", "govtest")
+                .env("LRC_ALWAYS_REMIND", "1")
+                .env("LRC_GOVERNANCE_TURNS", "2")
+                .env("LRC_INJECT_MAX_CHARS", "300")
+                .env("LRC_HANDOFF_MAX_CHARS", "300")
+                .env("LRC_HANDOFF_FALLBACK", "0")
+                .env_remove("LRC_PROMPT")
+                .env_remove("LRC_TOKEN")
+                .env_remove("LRC_HOOK_LOG")
+                .env_remove("TRAE_PROJECT_DIR")
+                .env_remove("CLAUDE_PROJECT_DIR")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("启动 powershell");
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(payload.as_bytes())
+                .expect("写 stdin");
+            let out = child.wait_with_output().expect("等待钩子退出");
+            assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let sid = "rust-handoff-empty-fallback";
+        let compact = format!(
+            r#"{{"prompt":"/compact ","session_id":"{sid}","agent_type":"solo_agent"}}"#
+        );
+        assert!(run(&compact).trim().is_empty());
+        let out = run(
+            &format!(r#"{{"prompt":"continue","session_id":"{sid}","agent_type":"solo_agent"}}"#),
+        );
+        assert!(
+            !out.contains("【LRC 交接卡"),
+            "交接卡为空时不应输出空卡片: {out}"
+        );
+        assert!(
+            out.contains("【LRC 记忆索引 · 项目 govtest")
+                && out.contains("【LRC 会话治理 · 上下文压缩后恢复】"),
+            "交接卡为空时应回退全局索引 + 通用恢复提示: {out}"
+        );
+        {
+            let reqs = requests.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                reqs.iter().any(|r| r.starts_with("POST /v1/context/handoff "))
+                    && reqs.iter().any(|r| r.starts_with("GET /v1/memories/recent?")),
+                "应先尝试 handoff 交接卡，再回退 recent 全局索引: {reqs:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// 行为级回归：SessionStart 注入的全局索引去重并受 LRC_INJECT_MAX_CHARS 整块预算限制。
+    #[test]
+    fn session_start_injection_budget_and_dedupe_works() {
+        let home = temp_home("session-start-budget");
+        let script = home.join("lrc-session-start.ps1");
+        write_ps1(&script, SESSION_START).expect("写入 SessionStart 模板");
+        let (base, _requests, _mock) = start_mock_lrc(MOCK_HANDOFF_BODY, MOCK_RECENT_BODY);
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.to_str().expect("脚本路径"),
+            ])
+            .env("LRC_BASE", &base)
+            .env("LRC_PROJECT", "govtest")
+            .env("LRC_INJECT_MAX_CHARS", "300")
+            .env_remove("LRC_TOKEN")
+            .env_remove("LRC_HOOK_LOG")
+            .output()
+            .expect("运行 SessionStart 钩子");
+        assert!(
+            out.status.success(),
+            "SessionStart 钩子应 exit 0: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            stdout.starts_with("【LRC 记忆索引 · 项目 govtest"),
+            "应输出记忆索引头: {stdout}"
+        );
+        assert_eq!(
+            stdout.matches("重复的记忆摘要").count(),
+            1,
+            "SessionStart 索引应去重: {stdout}"
+        );
+        assert!(
+            stdout.contains("已按注入预算截断"),
+            "SessionStart 索引超预算时应标注截断: {stdout}"
+        );
+        let len = stdout.trim().chars().filter(|c| *c != '\r').count();
+        assert!(
+            len <= 300,
+            "SessionStart 整块（含尾注）应受 LRC_INJECT_MAX_CHARS 限制: len={len} out={stdout}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn install_is_idempotent_and_preserves_existing_hooks() {
         let home = temp_home("idempotent");

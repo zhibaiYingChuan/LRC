@@ -302,6 +302,10 @@ pub mod reclassify_job;
 #[cfg(feature = "server")]
 pub mod absorb_service;
 
+// 跨宿主「会话交接卡」共享实现（REST / MCP / CLI 共用同一口径，v0.11.10）。
+#[cfg(feature = "server")]
+pub mod context_handoff;
+
 // === 核心引擎层（Apache License 2.0） ===
 // `core/lrc-algo/src/engine/` 源码通过 `#[path]` 挂载编译，按仓库根 LICENSE（Apache-2.0）授权。
 #[path = "../core/lrc-algo/src/engine/mod.rs"]

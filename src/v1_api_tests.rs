@@ -8032,6 +8032,177 @@ mod context_endpoints_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     // ════════════════════════════════════════════════════════════
+    // /context/handoff —— 跨宿主会话交接卡（v0.11.10）
+    // ════════════════════════════════════════════════════════════
+
+    /// 会话交接卡：只取本会话 model_declared 结论，按预算渲染，跨会话不混入。
+    #[tokio::test]
+    async fn handoff_builds_session_card_with_budget_and_filters() {
+        let dir = temp_dir("ctx_handoff_build");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        // 当前会话结论
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/absorb",
+            serde_json::json!({
+                "text": "[LRC]\n- decision: 采用 RwLock 读并发优先\n- constraint: 不要提交 secrets",
+                "session_id": "sess-h1",
+                "project": "demo",
+                "host": "trae"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["written"], 2, "{body}");
+
+        // 另一个会话的结论（不得混入）
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/absorb",
+            serde_json::json!({
+                "text": "[LRC]\n- decision: 另一个会话的结论不得混入",
+                "session_id": "sess-other",
+                "project": "demo",
+                "host": "trae"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["written"], 1, "{body}");
+
+        let (status, card) = post_json(
+            app.clone(),
+            "/context/handoff",
+            serde_json::json!({
+                "session_id": "sess-h1",
+                "variant": "上下文压缩后恢复",
+                "max_chars": 300
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{card}");
+        assert_eq!(card["session_id"], "sess-h1", "{card}");
+        assert_eq!(card["variant"], "上下文压缩后恢复", "{card}");
+        assert_eq!(card["count"], 2, "{card}");
+        assert_eq!(card["truncated"], false, "{card}");
+        let text = card["text"].as_str().expect("text 应为字符串");
+        assert!(text.chars().count() <= 300, "必须遵守预算：{text}");
+        assert!(
+            text.contains("【LRC 交接卡 · 上下文压缩后恢复 · 本会话结论 2 条】"),
+            "{text}"
+        );
+        assert!(text.contains("[决策] 采用 RwLock 读并发优先"), "{text}");
+        assert!(text.contains("[约束] 不要提交 secrets"), "{text}");
+        assert!(text.contains("以上为本会话已沉淀结论"), "{text}");
+        assert!(!text.contains("另一个会话"), "不得混入跨会话结论：{text}");
+        let items = card["items"].as_array().expect("items 应为数组");
+        assert_eq!(items.len(), 2, "{card}");
+        let labels: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .collect();
+        assert!(
+            labels.contains(&"决策") && labels.contains(&"约束"),
+            "{card}"
+        );
+
+        // 未知会话：空卡、无数据不算错误
+        let (status, empty) = post_json(
+            app.clone(),
+            "/context/handoff",
+            serde_json::json!({ "session_id": "sess-missing" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{empty}");
+        assert_eq!(empty["count"], 0, "{empty}");
+        assert_eq!(empty["text"], "", "{empty}");
+        assert_eq!(empty["truncated"], false, "{empty}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 参数与隐私边界：空 session_id 400 invalid_input；多租户缺 user_id 400 scope_required。
+    #[tokio::test]
+    async fn handoff_rejects_missing_session_and_scope() {
+        let dir = temp_dir("ctx_handoff_guard");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let local = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        let (status, body) = post_json(
+            local,
+            "/context/handoff",
+            serde_json::json!({ "session_id": "   " }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        let tenant = make_app(&dir_str, crate::privacy::TrustMode::MultiTenant);
+        let (status, body) = post_json(
+            tenant,
+            "/context/handoff",
+            serde_json::json!({ "session_id": "sess-mt" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "scope_required", "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// absorb 的 session_id 首尾空白会被 trim，handoff 能按 trim 后的会话 ID 命中；
+    /// handoff 的 JSON 类型错误统一返回 JSON 错误体（JsonRejection 映射）。
+    #[tokio::test]
+    async fn handoff_trims_absorb_session_id_and_maps_json_rejection() {
+        let dir = temp_dir("ctx_handoff_trim");
+        let dir_str = dir.to_str().unwrap().to_string();
+        let app = make_app(&dir_str, crate::privacy::TrustMode::LocalTrusted);
+
+        let (status, body) = post_json(
+            app.clone(),
+            "/context/absorb",
+            serde_json::json!({
+                "text": "[LRC]\n- decision: 带空白的会话 ID 也要能命中",
+                "session_id": "  sess-trim  ",
+                "project": "demo",
+                "host": "trae"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["written"], 1, "{body}");
+
+        let (status, card) = post_json(
+            app.clone(),
+            "/context/handoff",
+            serde_json::json!({ "session_id": "sess-trim" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{card}");
+        assert_eq!(card["count"], 1, "{card}");
+        assert!(
+            card["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("带空白的会话 ID 也要能命中"),
+            "{card}"
+        );
+
+        let (status, body) = post_json(
+            app,
+            "/context/handoff",
+            serde_json::json!({ "session_id": 123 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input", "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ════════════════════════════════════════════════════════════
     // /context/absorb —— 任务结束自动沉淀（v0.11.1）
     // ════════════════════════════════════════════════════════════
 

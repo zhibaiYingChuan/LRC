@@ -445,15 +445,21 @@ fn context_instructions() -> String {
 3. 用户表达技术偏好（"用 pnpm"）、做出选型决策（"数据库选 PostgreSQL"）、
    或产生跨会话约定时，立即 `remember`，不要等到会话结束。
 
-4. 上下文接近窗口上限时，先调用 `recall` 取回关键决策，再继续；
-   不要依赖宿主的自动摘要（它会丢失约束与指代锚点）。若宿主允许你主动
-   管理上下文，可用 `compress_context` 把较早消息压成摘要 checkpoint +
-   最近消息后再继续（不写库、零 LLM，推理字段自动丢弃）。
+4. 上下文接近窗口上限 / 压缩前：先把阶段结论用 `remember` 或 `[LRC]` 块落库；
+   压缩后或新开会话时，能拿到当前会话 ID 就先用 `session_handoff(session_id="<当前会话>")`
+   取回本会话交接卡（带类型、去重与字符预算的已沉淀结论）；拿不到 session_id（无钩子载荷的宿主）
+   或交接卡为空时直接回退 `recall` 取回关键决策，不要编造 session_id
+   （涉及历史与既有决策时不得凭摘要猜）。若宿主允许你主动管理上下文，可用
+   `compress_context` 把较早消息压成摘要 checkpoint + 最近消息后再继续（不写库、零 LLM）。
 
-5. 检索结果为空时，才允许回退到内置搜索；回退时必须在回复中说明
+5. 遇到宿主上下文超限错误（content is too large）时，先 `remember` / `[LRC]` 落库结论，
+   再新开短上下文会话并用 `recall` / `session_handoff` 恢复；不要在原会话反复重试，
+   LRC 不拦截、也不替代宿主的压缩动作。
+
+6. 检索结果为空时，才允许回退到内置搜索；回退时必须在回复中说明
    "LRC 未命中，已回退内置搜索"。
 
-6. 任务结束前，必须把本轮结论交给 LRC：宿主提供 `absorb` 工具时，调用
+7. 任务结束前，必须把本轮结论交给 LRC：宿主提供 `absorb` 工具时，调用
    `absorb(text="<本轮最终回复>")`；没有 `absorb` 时，用 `remember` 记录
    decision / preference / fact / code_context（最多 3 条）；只能执行 shell 时，
    运行 `lrc absorb "<本轮最终回复>" --host <工具名>`。宿主有 Stop/notify
@@ -943,6 +949,26 @@ fn handle_tools_list(id: Option<serde_json::Value>) -> JsonRpcResponse {
                     "dry_run": { "type": "boolean", "description": "只返回判定结果，不写库" }
                 }),
                 required: vec![],
+            },
+        },
+        ToolDefinition {
+            name: "session_handoff".into(),
+            description: "会话交接卡（跨宿主通用）— 按宿主会话 ID 取回本会话已沉淀的 `[LRC]` 结论（`event_id == session:<sid>` 且带 model_declared 标签），返回带类型标签、去重、字符预算截断的交接卡文本。用于上下文压缩后或新开会话时恢复本会话关键决策/约束，避免宿主摘要丢失细节。无数据时回退 `recall`；不读取/修改宿主对话历史。".into(),
+            input_schema: ToolInputSchema {
+                schema_type: "object".into(),
+                properties: serde_json::json!({
+                    "session_id": {
+                        "type": "string",
+                        "description": "宿主会话 ID（从钩子载荷/上下文取得；本工具按 event_id=session:<sid> 精确过滤）"
+                    },
+                    "variant": {
+                        "type": "string",
+                        "description": "展示变体（标题/脚注），如「上下文压缩后恢复」「自动压缩兜底」；缺省「会话交接」"
+                    },
+                    "max_chars": { "type": "integer", "description": "交接卡总字符预算（默认 800；低于 300 回落 800，上限 4000）" },
+                    "max_items": { "type": "integer", "description": "最多结论条数（默认 12，最大 50）" }
+                }),
+                required: vec!["session_id".into()],
             },
         },
         ToolDefinition {
@@ -3544,6 +3570,70 @@ async fn handle_tools_call(
                     &format!("{code}: 多租户模式必须提供 user_id 或 session_id"),
                 ),
                 Err(crate::absorb_service::AbsorbError::Internal(message)) => {
+                    make_error(id, -32603, &message)
+                }
+            }
+        }
+
+        // === 会话交接卡（跨宿主通用，不依赖 Trae 钩子）===
+        "session_handoff" => {
+            let req = crate::context_handoff::HandoffRequest {
+                session_id: arguments
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                user_id: arguments
+                    .get("user_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                variant: arguments
+                    .get("variant")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                max_chars: arguments
+                    .get("max_chars")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                max_items: arguments
+                    .get("max_items")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+            };
+            match crate::context_handoff::get_session_handoff(
+                state.memory_store.clone(),
+                crate::privacy::from_env(),
+                req,
+            )
+            .await
+            {
+                Ok(card) => {
+                    let text = if card.text.trim().is_empty() {
+                        format!(
+                            "本会话暂无已沉淀结论（session_id={}，variant={}）。可改用 recall 检索历史记忆。",
+                            card.session_id, card.variant
+                        )
+                    } else {
+                        card.text
+                    };
+                    let call_result = ToolCallResult {
+                        content: vec![TextContent {
+                            content_type: "text".into(),
+                            text,
+                        }],
+                    };
+                    make_response(id, to_json_value_safe(&call_result))
+                }
+                Err(crate::context_handoff::HandoffError::InvalidInput(message)) => {
+                    make_error(id, -32602, &message)
+                }
+                Err(crate::context_handoff::HandoffError::ScopeRequired(code)) => make_error(
+                    id,
+                    -32602,
+                    &format!(
+                        "{code}: 多租户模式必须提供 user_id（提供 session_id 时也必须同时提供 user_id）"
+                    ),
+                ),
+                Err(crate::context_handoff::HandoffError::Internal(message)) => {
                     make_error(id, -32603, &message)
                 }
             }
@@ -7331,6 +7421,10 @@ mod tests {
             instructions.contains("absorb"),
             "instructions 必须包含无钩子宿主的 absorb 兜底规则（v0.11.5）"
         );
+        assert!(
+            instructions.contains("session_handoff"),
+            "instructions 必须分发 session_handoff 会话交接卡（v0.11.10）"
+        );
     }
 
     // ---- 工具列表 ----
@@ -7345,8 +7439,8 @@ mod tests {
             .expect("tools/list 响应中 tools 应为数组，检查工具注册逻辑");
         assert_eq!(
             tools.len(),
-            17,
-            "应注册 17 个工具（含 absorb 与 compress_context）"
+            18,
+            "应注册 18 个工具（含 absorb、compress_context 与 session_handoff）"
         );
 
         // 验证记忆工具存在
@@ -7358,6 +7452,10 @@ mod tests {
                     .expect("工具列表中每个条目应有 name 字符串字段")
             })
             .collect();
+        assert!(
+            tool_names.contains(&"session_handoff"),
+            "缺少 session_handoff 工具（跨宿主会话交接卡）"
+        );
         assert!(tool_names.contains(&"remember"), "缺少 remember 工具");
         assert!(
             tool_names.contains(&"batch_remember"),
@@ -7692,6 +7790,94 @@ mod tests {
         let json = to_json(&resp);
         assert!(json["error"].is_object(), "空输入应返回错误");
         assert_eq!(json["error"]["code"], -32602);
+    }
+
+    // ---- session_handoff 会话交接卡工具测试（v0.11.10）----
+
+    /// MCP 入口与 REST 共用同一实现：absorb 写入本会话结论后，session_handoff 按
+    /// 预算与 event_id 精确过滤返回卡片；空会话走诚实空态，缺 session_id 报参数错。
+    #[tokio::test]
+    async fn test_session_handoff_tool_returns_budgeted_card() {
+        let state = test_state();
+        let absorb_params = serde_json::json!({
+            "name": "absorb",
+            "arguments": {
+                "items": [
+                    {"type": "decision", "content": "采用 RwLock 读并发优先"},
+                    {"type": "constraint", "content": "不要提交 secrets"}
+                ],
+                "session_id": "mcp-sess-1",
+                "host": "claude-code"
+            }
+        });
+        let resp = handle_tools_call(
+            &state,
+            &absorb_params,
+            Some(serde_json::Value::Number(303.into())),
+        )
+        .await;
+        let text = to_json(&resp)["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(text.contains("写入 2"), "前置 absorb 应写入 2 条: {text}");
+
+        let handoff_params = serde_json::json!({
+            "name": "session_handoff",
+            "arguments": {
+                "session_id": "mcp-sess-1",
+                "variant": "上下文压缩后恢复",
+                "max_chars": 300
+            }
+        });
+        let resp = handle_tools_call(
+            &state,
+            &handoff_params,
+            Some(serde_json::Value::Number(304.into())),
+        )
+        .await;
+        let json = to_json(&resp);
+        let card = json["result"]["content"][0]["text"]
+            .as_str()
+            .expect("session_handoff 应返回文本结果");
+        assert!(
+            card.contains("【LRC 交接卡 · 上下文压缩后恢复 · 本会话结论 2 条】"),
+            "{card}"
+        );
+        assert!(card.contains("[决策] 采用 RwLock 读并发优先"), "{card}");
+        assert!(card.contains("[约束] 不要提交 secrets"), "{card}");
+        assert!(card.chars().count() <= 300, "必须遵守预算：{card}");
+
+        // 空会话：返回提示文本而不是报错
+        let empty_params = serde_json::json!({
+            "name": "session_handoff",
+            "arguments": { "session_id": "mcp-sess-missing" }
+        });
+        let resp = handle_tools_call(
+            &state,
+            &empty_params,
+            Some(serde_json::Value::Number(305.into())),
+        )
+        .await;
+        let empty = to_json(&resp)["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(empty.contains("暂无已沉淀结论"), "{empty}");
+
+        // 缺 session_id：参数错误 -32602
+        let bad_params = serde_json::json!({
+            "name": "session_handoff",
+            "arguments": {}
+        });
+        let resp = handle_tools_call(
+            &state,
+            &bad_params,
+            Some(serde_json::Value::Number(306.into())),
+        )
+        .await;
+        let bad = to_json(&resp);
+        assert_eq!(bad["error"]["code"], -32602, "{bad}");
     }
 
     // ---- compress_context 上下文压缩工具测试 ----

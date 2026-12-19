@@ -94,6 +94,7 @@ lrc search "MemoryStore"
 | `lrc distill [文本\|--transcript 文件]` | 从对话提炼候选记忆（不写库） |
 | `lrc compress <messages.json\|->` | 长会话上下文压缩（返回可回灌模型的消息，不写库） |
 | `lrc absorb [文本\|-]` | 任务结束自动沉淀：过滤噪声、去重、写库 |
+| `lrc handoff --session-id <S>` | 会话交接卡：取本会话已沉淀结论（类型/去重/字符预算，跨宿主通用） |
 | `lrc migrate < - \| --file 文件>` | 把提炼结果批量写入（幂等） |
 | `lrc backup [--mode full\|core]` | 为当前实例创建记忆快照（默认 full） |
 | `lrc reclassify` | 全库重编码（`--progress` 看进度 / `--cancel` 取消 / `--resume` 续跑） |
@@ -152,6 +153,7 @@ http://127.0.0.1:3099/mcp
 |---|---|
 | `remember` / `batch_remember` | 写入单条 / 批量记忆 |
 | `absorb` | 任务结束自动沉淀（宿主钩子直接调用，自动过滤与去重） |
+| `session_handoff` | 会话交接卡（跨宿主通用：本会话已沉淀结论，带类型/去重/字符预算） |
 | `compress_context` | 长会话上下文压缩（返回可回灌消息与事实，不写库） |
 | `recall` / `recall_enhanced` | 检索记忆（标准 / 增强） |
 | `list_memories` | 分页列出与过滤 |
@@ -164,7 +166,7 @@ http://127.0.0.1:3099/mcp
 
 多租户部署（设置了 `LRC_API_TOKEN`）时，读写记忆的工具按 `src/server.rs` 的 `enforce_mcp_scope` 约束，通常需要同时提供 `user_id`；提供 `session_id` 时也必须提供 `user_id`。
 纯计算工具（`compress_context`）、代码索引工具（`search_code` / `codebase_stats`）与系统统计工具（`memory_stats` / `system_health`）无需这些参数；
-`archive` 是全库运维操作，多租户域禁用。本地可信域（未设置 token）无需这些参数。
+`session_handoff` 读取会话记忆，多租户域需同时提供 `user_id`；`archive` 是全库运维操作，多租户域禁用。本地可信域（未设置 token）无需这些参数。
 
 ---
 
@@ -213,9 +215,22 @@ LRC 的「联想」不是内容相似度，而是**记录下来的关系**——
 **上下文压缩**：`compress_context`（MCP）/ `POST /v1/context/compress` / `lrc compress`
 把长会话压成「system 原文 + 摘要 checkpoint + 最近消息」的可回灌消息，并返回可交给 `absorb` 的 `facts`；
 纯计算不写库，LRC 不拦截、不替换宿主自己的压缩，只在调用方需要时显式调用。
+**跨宿主会话交接（v0.11.10）**：`session_handoff`（MCP）/ `POST /v1/context/handoff` / `lrc handoff --session-id <S>`
+从本会话已沉淀的 `[LRC]` 结论生成带类型标签、去重与字符预算的 `【LRC 交接卡】`（服务端按
+`event_id == "session:<sid>"` 精确过滤 `model_declared` 结论）；所有宿主规则模板与 MCP instructions 均分发
+「长会话治理与会话交接」通用规则，Trae 的 `/compact` 按钮与 `4006` 处置仅作为 Trae 专属补充。
 **边界**：只有调用方自己持有消息列表、并会用返回的 `messages` 替换原历史时才有效；它不会改写
-Trae 等宿主自己保存的会话，**不能**解除 Trae 的 `4006`（content is too large）。Trae 报 4006 时应调小
-该自定义模型的上下文窗口以提前触发 Trae 自带压缩，或新开会话后用 `recall` 取回结论。
+Trae 等宿主自己保存的会话，**不能**解除 Trae 的 `4006`（content is too large）。
+Trae IDE（内置 Agent）的手动压缩入口是：点击对话底部的上下文使用率（如 `◐ 4%`）→「上下文使用率」面板的
+「压缩」按钮触发宿主 CompactFake（实测点击后 Trae 发出 `/compact` 指令消息并完成原生压缩，约 30~40 秒；
+该入口仅内置 Agent 生效，`/compact` 同时也是 TRAE CLI 的命令）。
+Trae 的 LRC Hook 会按轮次提醒点击压缩按钮，并由 Stop `absorb`（压缩前落库）+ 压缩后调用统一
+`/v1/context/handoff` 注入结构化「交接卡」+ `recall` 组成长会话治理闭环；
+超窗/长任务中的自动压缩不发 `/compact` 钩子消息，由每轮小预算交接卡兜底
+（详见 [integrations/hooks/trae/README.md](integrations/hooks/trae/README.md)）。
+Claude Code 适配器同样接入统一交接卡：`PreCompact` 把结论写入本会话交接池、`SessionStart(source=compact)`
+注入交接卡、`Stop` 做 `absorb` WAL（详见 [integrations/hooks/claude-code/README.md](integrations/hooks/claude-code/README.md)）。
+Trae 报 4006 时应调小该自定义模型的「上下文窗口-输入/输出」以让 Trae 自带压缩提前触发，或新开会话后用 `recall` 取回结论。
 请求体上限：`/v1` 默认 2 MiB，仅资产上传（14 MiB）、`/v1/context/compress` 与 `/mcp`（32 MiB，对齐 CLI stdin 上限）放宽。
 
 ### 检索
